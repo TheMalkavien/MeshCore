@@ -250,6 +250,8 @@ public:
   bool tryParsePacket(Packet* pkt, const uint8_t* raw, int len);
 
 private:
+  // Milliseconds until the nearest scheduled wake, capped; 0 = work already due (do not sleep).
+  uint32_t idleSleepMillis(uint32_t now) const;
   void checkRecv();
   void checkSend();
 };
