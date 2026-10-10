@@ -268,6 +268,7 @@ void RadioLibWrapper::startRecv() {
   int err = startReceiveMode();
   if (err == RADIOLIB_ERR_NONE) {
     state = STATE_RX;
+    if (_nf_calib_active && !_rx_ps_armed) _nf_sample_from = millis() + NF_CALIB_SETTLE_MS;
   } else {
     MESH_DEBUG_PRINTLN("RadioLibWrapper: error: startReceive(%d)", err);
   }
@@ -541,7 +542,8 @@ bool RadioLibWrapper::prepareForSleep() {
 }
 
 void RadioLibWrapper::applyDefaultRxPowerSaving(uint8_t sf, float bw) {
-#if defined(RXPS_DEFAULT_ENABLED) && RXPS_DEFAULT_ENABLED
+#if (defined(RXPS_DEFAULT_ENABLED) && RXPS_DEFAULT_ENABLED) || \
+    (!defined(RXPS_DEFAULT_ENABLED) && defined(MLK_RP2040_LOWPOWER) && MLK_RP2040_LOWPOWER)
   uint32_t rx_us, sleep_us;
   if (supportsRxPowerSaving() && calcRxPowerSavingLevel(
       RX_POWERSAVING_BALANCED_LEVEL, sf, bw, RX_POWERSAVING_PROFILE_PREAMBLE,
