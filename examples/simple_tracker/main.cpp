@@ -3,11 +3,6 @@
 #include "TrackerMesh.h"
 #include "tracker_peripherals.h"
 
-#ifdef DISPLAY_CLASS
-  #include "../simple_sensor/UITask.h"
-  static UITask ui_task(display);
-#endif
-
 StdRNG fast_rng;
 SimpleMeshTables tables;
 TrackerMesh the_mesh(board, radio_driver, *new ArduinoMillis(), fast_rng, rtc_clock, tables);
@@ -139,7 +134,7 @@ void setup() {
   TRACKER_DBG("mesh.begin done");
 
 #ifdef DISPLAY_CLASS
-  ui_task.begin(the_mesh.getNodePrefs(), FIRMWARE_BUILD_DATE, FIRMWARE_VERSION);
+  ui_task.begin(the_mesh.getNodePrefs(), FIRMWARE_BUILD_DATE, FIRMWARE_VERSION, "< Tracker >");
   TRACKER_DBG("ui_task.begin done");
 #endif
 

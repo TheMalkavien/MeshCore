@@ -322,12 +322,29 @@ WRAPPER_CLASS radio_driver(radio, board);
 ESP32RTCClock fallback_clock;
 AutoDiscoverRTCClock rtc_clock(fallback_clock);
 // GPS_EN (GPIO35) drives N-ch MOSFET → P-ch high-side switch; GPS_RESET (GPIO36) active LOW
-MicroNMEALocationProvider nmea = MicroNMEALocationProvider(Serial1, &rtc_clock, GPS_RESET, GPS_EN, &board.periph_power);
+class HeltecTrackerGpsDriver : public NmeaGpsDriver {
+public:
+  HeltecTrackerGpsDriver()
+    : NmeaGpsDriver(Serial1, PIN_GPS_TX, PIN_GPS_RX, GPS_RESET, GPS_EN,
+                    &board.periph_power) {}
+
+  void reset() override {
+    NmeaGpsDriver::reset();
+    // UC6580 setup (CFGSYS only if HWT_GPS_SEND_CFGSYS_ON_START, NMEA filter, AIDTIME/AIDPOS)
+    if (isActive()) {
+      apply_uc6580_runtime_config();
+    }
+  }
+};
+
+HeltecTrackerGpsDriver gps_driver;
+MicroNMEALocationProvider nmea(gps_driver, &rtc_clock);
 HWTSensorManager sensors = HWTSensorManager(nmea);
 
 #ifdef DISPLAY_CLASS
   DISPLAY_CLASS display(&board.periph_power);   // peripheral power pin is shared
   MomentaryButton user_btn(PIN_USER_BTN, 1000, true);
+  UITask ui_task(&board, &display);
 #endif
 
 bool radio_init() {
@@ -348,25 +365,23 @@ mesh::LocalIdentity radio_new_identity() {
 }
 
 void HWTSensorManager::start_gps() {
-  if (!gps_active) {
+  if (!_location->isGpsOn()) {
     HWT_GPS_DBG("GPS power ON");
-    board.periph_power.claim();
-
-    gps_active = true;
-    apply_uc6580_runtime_config();
+    // gps_driver claims periph_power, opens Serial1 and runs the UC6580 setup from reset()
+    _location->setGpsOn(true);
   } else {
     HWT_GPS_DBG("GPS start ignored: already active");
   }
 }
 
 void HWTSensorManager::stop_gps() {
-  if (gps_active) {
+  if (_location->isGpsOn()) {
     HWT_GPS_DBG("GPS power OFF");
     double aid_lat = node_lat;
     double aid_lon = node_lon;
     double aid_alt = node_altitude;
 
-    if (_location && _location->isValid()) {
+    if (_location->isValid()) {
       long raw_lat = _location->getLatitude();
       long raw_lon = _location->getLongitude();
       long raw_alt = _location->getAltitude();
@@ -383,17 +398,14 @@ void HWTSensorManager::stop_gps() {
     }
 
     save_aid_position(aid_lat, aid_lon, aid_alt);
-    gps_active = false;
-
-    board.periph_power.release();
+    _location->setGpsOn(false);   // releases periph_power
   } else {
     HWT_GPS_DBG("GPS stop ignored: already inactive");
   }
 }
 
 bool HWTSensorManager::begin() {
-  // init GPS port
-  Serial1.begin(115200, SERIAL_8N1, PIN_GPS_RX, PIN_GPS_TX);
+  // the GPS UART (pins, baud rate) is now configured by gps_driver when the GPS is started
   return true;
 }
 
@@ -410,7 +422,7 @@ void HWTSensorManager::loop() {
   _location->loop();
 
   if (millis() > next_gps_update) {
-    if (gps_active && _location->isValid()) {
+    if (_location->isGpsOn() && _location->hasValidFix()) {
       node_lat = ((double)_location->getLatitude())/1000000.;
       node_lon = ((double)_location->getLongitude())/1000000.;
       node_altitude = ((double)_location->getAltitude()) / 1000.0;
@@ -427,7 +439,7 @@ const char* HWTSensorManager::getSettingName(int i) const {
 }
 const char* HWTSensorManager::getSettingValue(int i) const {
   if (i == 0) {
-    return gps_active ? "1" : "0";
+    return _location->isGpsOn() ? "1" : "0";
   }
   return NULL;
 }

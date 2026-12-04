@@ -224,7 +224,7 @@ TrackerMesh::GPSState TrackerMesh::getGPSState() const {
   s.location = sensors.getLocationProvider();
   s.has_provider = (s.location != NULL);
   if (s.has_provider) {
-    s.enabled = s.location->isEnabled();
+    s.enabled = s.location->isActive();
     s.valid = s.enabled && s.location->isValid();
     s.sats = s.location->satellitesCount();
     s.timestamp = s.location->getTimestamp();
