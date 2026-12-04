@@ -36,6 +36,7 @@ file(GLOB app_sources
   "${CMAKE_SOURCE_DIR}/src/helpers/sensors/*.cpp"
   "${CMAKE_SOURCE_DIR}/src/helpers/ui/MomentaryButton.cpp"
   "${CMAKE_SOURCE_DIR}/src/helpers/ui/SSD1306Display.cpp"
+  "${CMAKE_SOURCE_DIR}/src/helpers/ui/BaseUITask.cpp"
   "${CMAKE_SOURCE_DIR}/${MESHCORE_VARIANT_DIR}/*.cpp"
   "${CMAKE_SOURCE_DIR}/${MESHCORE_APP_DIR}/*.cpp"
 )
@@ -44,10 +45,22 @@ if(MESHCORE_APP_KIND STREQUAL "companion")
   file(GLOB companion_sources
     "${CMAKE_SOURCE_DIR}/src/helpers/esp32/*.cpp"
     "${CMAKE_SOURCE_DIR}/src/helpers/bridges/BridgeBase.cpp"
-    "${CMAKE_SOURCE_DIR}/examples/companion_radio/ui-new/*.cpp"
+    "${CMAKE_SOURCE_DIR}/src/helpers/ui/companion-new/*.cpp"
   )
   list(APPEND app_sources ${companion_sources})
+  set(MESHCORE_UI_DIR "src/helpers/ui/companion-new")
+  set(MESHCORE_VARIANT_UI_DIR "${MESHCORE_VARIANT_DIR}/ui-companion")
+else()
+  file(GLOB server_ui_sources "${CMAKE_SOURCE_DIR}/src/helpers/ui/server/*.cpp")
+  list(APPEND app_sources ${server_ui_sources})
+  set(MESHCORE_UI_DIR "src/helpers/ui/server")
+  set(MESHCORE_VARIANT_UI_DIR "${MESHCORE_VARIANT_DIR}/ui-other")
 endif()
+
+# Variants that split the display/UI instances per role (heltec_v3) keep them in
+# ui-companion/ or ui-other/; the V4 declares them in its own target.cpp.
+file(GLOB variant_ui_sources "${CMAKE_SOURCE_DIR}/${MESHCORE_VARIANT_UI_DIR}/*.cpp")
+list(APPEND app_sources ${variant_ui_sources})
 
 list(SORT app_sources)
 
@@ -58,10 +71,12 @@ idf_component_register(
     "${CMAKE_SOURCE_DIR}/src"
     "${CMAKE_SOURCE_DIR}/${MESHCORE_VARIANT_DIR}"
     "${CMAKE_SOURCE_DIR}/${MESHCORE_APP_DIR}"
+    "${CMAKE_SOURCE_DIR}/src/helpers/ui"
+    "${CMAKE_SOURCE_DIR}/${MESHCORE_UI_DIR}"
 )
 
 if(MESHCORE_APP_KIND STREQUAL "companion")
   target_include_directories(${COMPONENT_LIB} PRIVATE
-    "${CMAKE_SOURCE_DIR}/examples/companion_radio/ui-new"
+    "${CMAKE_SOURCE_DIR}/src/helpers/ui/companion-new"
   )
 endif()

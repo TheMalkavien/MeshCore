@@ -2,7 +2,6 @@
 
 #include <Mesh.h>
 #include <helpers/SensorManager.h>
-#include <helpers/sensors/GPSUpdateSchedule.h>
 #include <helpers/sensors/LocationProvider.h>
 
 class EnvironmentSensorManager : public SensorManager {
@@ -21,41 +20,19 @@ protected:
   uint8_t      next_available_channel = TELEM_CHANNEL_SELF + 1;
 
   bool     gps_detected = false;
-  bool     gps_active = false;
-  // Zero means one acquisition after GPS is enabled, with no automatic repeat.
-  uint32_t gps_update_interval_sec = 0;
+  uint32_t gps_update_interval_sec = 1;
 
   #if ENV_INCLUDE_GPS
   LocationProvider* _location;
-  GPSUpdateSchedule gps_update_schedule;
-  bool gps_fix_window_active = false;
-  uint32_t gps_fix_window_deadline_ms = 0;
   void start_gps();
   void stop_gps();
   void initBasicGPS();
-  void updateLocationFromFix();
-  void beginGPSFixWindow();
-  void endGPSFixWindow(bool fixed);
-  bool isGPSFixWindowExpired(uint32_t now_ms) const;
-  #if defined(ESP_PLATFORM) && defined(CONFIG_PM_ENABLE)
-  bool gps_pm_lock_active = false;
-  void setGPSPMLightSleep(bool enable);
-  #endif
-  #ifdef RAK_BOARD
-  void rakGPSInit();
-  bool gpsIsAwake(uint8_t ioPin);
-  #endif
   #endif
 
 public:
   #if ENV_INCLUDE_GPS
   EnvironmentSensorManager(LocationProvider &location): _location(&location){};
   LocationProvider* getLocationProvider() { return _location; }
-  // True while the GPS is enabled at all.
-  bool isGPSActive() const { return gps_active; }
-  // True only while actively acquiring a fix (GPS UART is streaming NMEA and
-  // must be serviced frequently; also holds off auto light-sleep via a PM lock).
-  bool isGPSFixWindowActive() const { return gps_fix_window_active; }
   bool isGPSDetected() const override { return gps_detected; }
   #else
   EnvironmentSensorManager(){};

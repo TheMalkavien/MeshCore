@@ -37,6 +37,11 @@ public:
     ((CustomSX1262 *)_radio)->setMaxPayloadMillis(pm.payloadMillis);
   }
 
+  bool lastRxHadCRC() override {
+    bool crc = true;
+    ((CustomSX1262 *)_radio)->getLoRaRxHeaderInfo(NULL, &crc);
+    return crc;
+  }
   bool isReceivingPacket() override {
     // While duty-cycling, BUSY marks the sleep phase: probing IRQ flags over
     // SPI there could wake the chip and break the cycle. Only skip the probe
@@ -64,6 +69,7 @@ public:
   }
 
   bool supportsRxPowerSaving() const override { return true; }
+  bool supportsRxBoostedGain() const override { return true; }
 
 protected:
   bool radioDeepInit() override {

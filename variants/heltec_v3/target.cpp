@@ -17,20 +17,11 @@ AutoDiscoverRTCClock rtc_clock(fallback_clock);
 
 #if ENV_INCLUDE_GPS
   #include <helpers/sensors/MicroNMEALocationProvider.h>
-  MicroNMEALocationProvider nmea = MicroNMEALocationProvider(Serial1, &rtc_clock);
+  NmeaGpsDriver gps_driver(Serial1);
+  MicroNMEALocationProvider nmea(gps_driver, &rtc_clock);
   EnvironmentSensorManager sensors = EnvironmentSensorManager(nmea);
 #else
   EnvironmentSensorManager sensors;
-#endif
-
-#ifdef DISPLAY_CLASS
-  #if defined(HELTEC_V3_LOW_POWER_PROFILE)
-    DISPLAY_CLASS display(&(board.periph_power));
-    MomentaryButton user_btn(PIN_USER_BTN, 1000, true, true);
-  #else
-    DISPLAY_CLASS display;
-    MomentaryButton user_btn(PIN_USER_BTN, 1000, true);
-  #endif
 #endif
 
 bool radio_init() {
@@ -48,4 +39,3 @@ mesh::LocalIdentity radio_new_identity() {
   RadioNoiseListener rng(radio);
   return mesh::LocalIdentity(&rng);  // create new random identity
 }
-

@@ -90,7 +90,10 @@ bool SSD1306Display::begin() {
   #ifdef DISPLAY_ROTATION
   display.setRotation(DISPLAY_ROTATION);
   #endif
-  const bool ok = display.begin(SSD1306_SWITCHCAPVCC, DISPLAY_ADDRESS, true, false) && i2c_probe(Wire, DISPLAY_ADDRESS);
+  bool ok = display.begin(SSD1306_SWITCHCAPVCC, DISPLAY_ADDRESS, true, false);
+  #if !(defined(PIN_OLED_CS) && defined(PIN_OLED_DC))
+  ok = ok && i2c_probe(Wire, DISPLAY_ADDRESS);
+  #endif
 #ifdef OLED_CONTRAST
   if (ok) {
     // Lower panel current while keeping readable UI.
