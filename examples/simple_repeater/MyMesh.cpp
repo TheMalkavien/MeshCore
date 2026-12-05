@@ -1482,6 +1482,20 @@ void MyMesh::handleCommand(uint32_t sender_timestamp, char *command, char *reply
     command += prefix_len;
   }
 
+  // RXPS first: the other stack branches append their commands at the tail of
+  // this chain, and two branches adding at the same spot conflict when merged.
+  if (strcmp(command, "get rxps") == 0) {
+    RXPowerSavingCLI::get(&_rx_ps, rxPowerSavingControlOf(&radio_driver), _radio_sf, _radio_bw,
+                          reply, CLI_REPLY_SIZE - prefix_len);
+  } else if (strncmp(command, "set rxps ", 9) == 0) {
+    if (RXPowerSavingCLI::set(command + 9, _radio_sf, _radio_bw, &_rx_ps,
+                              rxPowerSavingControlOf(&radio_driver), reply, CLI_REPLY_SIZE - prefix_len)) {
+      _rx_ps_user_set = true;   // from now on the build default no longer applies
+      if (!saveRxPowerSaving()) {
+        snprintf(reply, CLI_REPLY_SIZE - prefix_len, "ERROR: applied, but not saved");
+      }
+    }
+  } else
   // handle ACL related commands
   if (memcmp(command, "setperm ", 8) == 0) {   // format:  setperm {pubkey-hex} {permissions-int8}
     char* hex = &command[8];
@@ -1524,17 +1538,6 @@ void MyMesh::handleCommand(uint32_t sender_timestamp, char *command, char *reply
     } else {
       sendNodeDiscoverReq();
       strcpy(reply, "OK - Discover sent");
-    }
-  } else if (strcmp(command, "get rxps") == 0) {
-    RXPowerSavingCLI::get(&_rx_ps, rxPowerSavingControlOf(&radio_driver), _radio_sf, _radio_bw,
-                          reply, CLI_REPLY_SIZE - prefix_len);
-  } else if (strncmp(command, "set rxps ", 9) == 0) {
-    if (RXPowerSavingCLI::set(command + 9, _radio_sf, _radio_bw, &_rx_ps,
-                              rxPowerSavingControlOf(&radio_driver), reply, CLI_REPLY_SIZE - prefix_len)) {
-      _rx_ps_user_set = true;   // from now on the build default no longer applies
-      if (!saveRxPowerSaving()) {
-        snprintf(reply, CLI_REPLY_SIZE - prefix_len, "ERROR: applied, but not saved");
-      }
     }
   } else{
     _cli.handleCommand(sender_timestamp, command, reply);  // common CLI commands
