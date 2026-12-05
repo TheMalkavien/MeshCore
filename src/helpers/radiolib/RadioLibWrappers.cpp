@@ -13,6 +13,10 @@
 #define SAMPLING_THRESHOLD  14
 #define NOISE_FLOOR_BATCH_TIMEOUT  30000  // ms a single calibration batch may take
 
+#define NF_CALIB_INTERVAL_MS 60000UL
+#define NF_CALIB_TIMEOUT_MS 5000UL
+#define NF_CALIB_SETTLE_MS 20UL
+
 static volatile uint8_t state = STATE_IDLE;
 static RadioLibWrapper* g_wrapper_for_sleep = nullptr;
 
@@ -93,16 +97,32 @@ void RadioLibWrapper::setTxPower(int8_t dbm) {
 #if defined(USE_LR2021)
   idle();
 #endif
+  prepareForRadioConfig();
   _radio->setOutputPower(dbm);
 }
 
 void RadioLibWrapper::idle() {
+  if (_rx_ps_armed) stopReceiveDutyCycle();
   _radio->standby();
   state = STATE_IDLE;   // need another startReceive()
 }
 
+void RadioLibWrapper::powerOff() {
+  if (_rx_ps_armed) stopReceiveDutyCycle();
+  _radio->sleep();
+  state = STATE_IDLE;
+}
+
 void RadioLibWrapper::triggerNoiseFloorCalibrate(int threshold) {
   _threshold = threshold;
+
+  // While the receiver is duty-cycled nothing samples in the background (the chip is asleep
+  // most of the time), so a batch started here could only starve. The periodic RXPS
+  // calibration, which leaves the duty cycle to sample, is the one source of the floor in
+  // that mode and runs its own batch: leave it alone. The same goes for the short gaps
+  // (transmit, RX restart) in which the duty cycle is merely not armed yet.
+  if (_rx_ps_armed || _nf_calib_active || (_rx_ps_enabled && !isInRecvMode())) return;
+
   if (_num_floor_samples >= NUM_NOISE_FLOOR_SAMPLES) {  // previous batch is complete
     startFloorBatch();
     return;
@@ -138,11 +158,26 @@ void RadioLibWrapper::doResetAGC() {
 }
 
 void RadioLibWrapper::resetAGC() {
-  // make sure we're not mid-receive of packet!
-  if ((state & STATE_INT_READY) != 0 || isReceivingPacket()) return;
+  // make sure we're not mid-receive or mid-transmit of a packet
+  if (isPacketPendingOrReceiving() || state == STATE_TX_WAIT) return;
+
+  // Duty-cycled receiver (or one already out of the duty cycle for a calibration)?
+  const bool duty_cycled = _rx_ps_armed || _nf_calib_active;
+  if (_rx_ps_armed) stopReceiveDutyCycle();
 
   doResetAGC();
   state = STATE_IDLE;   // trigger a startReceive()
+
+  if (duty_cycled) {
+    // Nothing samples in the background in this mode, so the floor has to be re-measured
+    // on purpose. Run the RXPS calibration now instead of blocking here: it keeps the radio
+    // in continuous RX, samples from loop(), publishes only a batch of at least
+    // MIN_NOISE_FLOOR_SAMPLES and then re-arms the duty cycle. Unfiltered, for the reason
+    // given below; the published floor stays in place until the new one replaces it.
+    _floor_unfiltered = true;
+    beginNoiseFloorCalib(millis());
+    return;
+  }
 
   // Reset noise floor sampling so it reconverges from scratch.
   // Without this, a stuck _noise_floor of -120 makes the sampling threshold
@@ -152,9 +187,76 @@ void RadioLibWrapper::resetAGC() {
   startFloorBatch();
 }
 
+// Clear the RX/idle state so the next loop calls startRecv() again, without
+// dropping an STATE_INT_READY that the ISR may raise while we are in here.
+// A plain `state = STATE_IDLE` loses that flag (and with it, a received
+// packet) when setFlag() fires between the test and the store.
+void RadioLibWrapper::requestRestartRecv() {
+  noInterrupts();
+  if ((state & ~STATE_INT_READY) != STATE_TX_WAIT) {
+    state &= STATE_INT_READY;   // STATE_IDLE, but keep a pending interrupt
+  }
+  interrupts();
+}
+
+bool RadioLibWrapper::isPacketPendingOrReceiving() {
+  return (state & STATE_INT_READY) != 0 || isReceivingPacket();
+}
+
+void RadioLibWrapper::noiseFloorCalibCheck() {
+  unsigned long now = millis();
+  if (_nf_calib_active) {
+    if (!_rx_ps_enabled || (long)(now - _nf_calib_deadline) >= 0) {
+      endNoiseFloorCalib(now);
+    } else if (_rx_ps_armed && !isPacketPendingOrReceiving()) {
+      // A packet may have delayed the RXPS-to-continuous-RX transition.
+      requestRestartRecv();
+    }
+  } else if (_rx_ps_enabled && _rx_ps_armed && state == STATE_RX &&
+             (_nf_last_calib == 0 || now - _nf_last_calib >= NF_CALIB_INTERVAL_MS) &&
+             !isPacketPendingOrReceiving()) {
+    beginNoiseFloorCalib(now);
+    if (!isPacketPendingOrReceiving()) requestRestartRecv();
+  }
+}
+
+// Opens a calibration window: the next RX start is continuous (see startReceiveMode()),
+// loop() samples into a fresh batch after the settle time, and endNoiseFloorCalib()
+// publishes it and hands the receiver back to the duty cycle.
+void RadioLibWrapper::beginNoiseFloorCalib(unsigned long now) {
+  _nf_calib_active = true;
+  _nf_calib_deadline = now + NF_CALIB_TIMEOUT_MS;
+  _nf_sample_from = now + NF_CALIB_SETTLE_MS;
+  startFloorBatch();
+}
+
+void RadioLibWrapper::endNoiseFloorCalib(unsigned long now) {
+  if (_num_floor_samples >= MIN_NOISE_FLOOR_SAMPLES && _floor_sample_sum != 0) {
+    publishNoiseFloor();
+  } else {
+    // Starved (channel busy, or the floor rose past the sampling filter). Same policy as a
+    // starved background batch: keep the published floor and let the next calibration
+    // sample unfiltered, rather than switch int.thresh off with a zero until then.
+    _floor_unfiltered = true;
+  }
+  // Close the batch. Left part-filled it would be resumed by loop() - with its sum already
+  // cleared - as soon as the radio went back to continuous RX (RXPS turned off, arming
+  // failed, OTA session). The next trigger then starts a clean one.
+  _num_floor_samples = NUM_NOISE_FLOOR_SAMPLES;
+  _floor_sample_sum = 0;
+  _nf_calib_active = false;
+  _nf_last_calib = now;
+  if (!isPacketPendingOrReceiving()) requestRestartRecv();
+}
+
 void RadioLibWrapper::loop() {
+  noiseFloorCalibCheck();
+
   if (_num_floor_samples < NUM_NOISE_FLOOR_SAMPLES) {
-    if (state == STATE_RX && !isReceivingPacket()) {
+    // No RSSI read while duty-cycling (the chip is mostly asleep), nor before a
+    // calibration window has settled into continuous RX.
+    if (state == STATE_RX && !_rx_ps_armed &&
+        !(_nf_calib_active && (long)(millis() - _nf_sample_from) < 0) && !isReceivingPacket()) {
       int rssi = getCurrentRSSI();
       if (_floor_unfiltered || rssi < _noise_floor + SAMPLING_THRESHOLD) {  // only consider samples below current floor + sampling THRESHOLD
         _num_floor_samples++;
@@ -162,7 +264,11 @@ void RadioLibWrapper::loop() {
       }
     }
   } else if (_floor_sample_sum != 0) {
-    publishNoiseFloor();
+    if (_nf_calib_active) {
+      endNoiseFloorCalib(millis());   // publishes, then hands the receiver back to the duty cycle
+    } else {
+      publishNoiseFloor();
+    }
   }
 }
 
@@ -170,12 +276,147 @@ void RadioLibWrapper::startRecv() {
   #if defined(USE_LR2021)
   _radio->standby(); // without this LR2021 can throw -706 when calling startReceive after hardware CAD when side detectors are enabled
   #endif
-  int err = _radio->startReceive();
+  int err = startReceiveMode();
   if (err == RADIOLIB_ERR_NONE) {
     state = STATE_RX;
+    if (_nf_calib_active && !_rx_ps_armed) _nf_sample_from = millis() + NF_CALIB_SETTLE_MS;
   } else {
     MESH_DEBUG_PRINTLN("RadioLibWrapper: error: startReceive(%d)", err);
   }
+}
+
+int16_t RadioLibWrapper::startReceiveMode() {
+  // Periodic calibration switches RXPS to continuous RX. Re-check at the
+  // hardware transition so a preamble that arrived after the scheduler's
+  // idle check is not aborted by stopReceiveDutyCycle().
+  if (_nf_calib_active && _rx_ps_armed && isPacketPendingOrReceiving()) {
+    return RADIOLIB_ERR_NONE;
+  }
+  if (_rx_ps_armed) stopReceiveDutyCycle();
+  // A firmware update streams chunks back to back, often on a short-preamble
+  // preset at the edge of range: duty-cycled RX only gets part of each preamble
+  // and misses the weak ones. Receive continuously while a session is open;
+  // the first RX restart after it closes re-arms the duty cycle.
+  if (!_rx_ps_enabled || _nf_calib_active || _board->isOTASessionActive()) {
+    _rx_ps_armed = false;
+    _rx_ps_last_error = RADIOLIB_ERR_NONE;
+    return _radio->startReceive();
+  }
+
+  if (!_rx_ps_arm_retry.canAttempt()) {
+    // arming has failed repeatedly; stop paying for a doomed SPI round-trip on
+    // every RX restart. A config change (setRxPowerSaving) re-enables retries.
+    _rx_ps_armed = false;
+    return _radio->startReceive();
+  }
+
+  const RadioLibIrqFlags_t irq_flags =
+      RADIOLIB_IRQ_RX_DEFAULT_FLAGS |
+      (1UL << RADIOLIB_IRQ_PREAMBLE_DETECTED);
+  const RadioLibIrqFlags_t irq_mask =
+      (1UL << RADIOLIB_IRQ_RX_DONE) |
+      (1UL << RADIOLIB_IRQ_TIMEOUT) |
+      (1UL << RADIOLIB_IRQ_CRC_ERR) |
+      (1UL << RADIOLIB_IRQ_HEADER_ERR);
+
+  uint32_t eff_rx_us = _rx_ps_rx_us;
+  uint32_t eff_sleep_us = _rx_ps_sleep_us;
+  int16_t err = armDutyCycle(irq_flags, irq_mask, &eff_rx_us, &eff_sleep_us);
+  if (err == RADIOLIB_ERR_NONE) {
+    _rx_ps_armed = true;
+    _rx_ps_last_error = RADIOLIB_ERR_NONE;
+    _rx_ps_arm_retry.recordSuccess();
+    _rx_ps_eff_rx_us = eff_rx_us;
+    _rx_ps_eff_sleep_us = eff_sleep_us;
+    return err;
+  }
+
+  _rx_ps_armed = false;
+  _rx_ps_last_error = err;
+  _rx_ps_eff_rx_us = 0;
+  _rx_ps_eff_sleep_us = 0;
+  n_rx_ps_arm_failures++;
+  _rx_ps_arm_retry.recordFailure();
+  MESH_DEBUG_PRINTLN("RadioLibWrapper: startReceiveDutyCycle(%d), continuous RX fallback", err);
+  int16_t fallback_err = _radio->startReceive();
+  if (fallback_err != RADIOLIB_ERR_NONE) _rx_ps_last_error = fallback_err;
+  return fallback_err;
+}
+
+void RadioLibWrapper::stopReceiveDutyCycle() {
+  int16_t err = stopDutyCycleHardware();
+  _rx_ps_armed = false;
+  _rx_ps_eff_rx_us = 0;
+  _rx_ps_eff_sleep_us = 0;
+  if (err != RADIOLIB_ERR_NONE) _rx_ps_last_error = err;
+}
+
+bool RadioLibWrapper::isPacketReady() {
+  if (!_rx_ps_armed) return true;
+  return _radio->checkIrq(RADIOLIB_IRQ_RX_DONE) != 0;
+}
+
+void RadioLibWrapper::prepareForRadioConfig() {
+  if (!_rx_ps_armed) return;
+
+  stopReceiveDutyCycle();
+  requestRestartRecv();
+}
+
+bool RadioLibWrapper::setRxPowerSaving(bool enabled, uint32_t rx_us, uint32_t sleep_us) {
+  if (!applyRxPowerSaving(enabled, rx_us, sleep_us)) return false;
+  _rx_ps_explicit = true;   // the application owns the setting now: the build default stands down
+  _rx_ps_has_config = false;   // raw periods: whoever set them follows the radio params itself
+  return true;
+}
+
+bool RadioLibWrapper::setRxPowerSavingConfig(const RxPowerSavingConfig& config) {
+  if (config.enabled && !supportsRxPowerSaving()) return false;
+  _rx_ps_config = config;
+  _rx_ps_has_config = true;
+  _rx_ps_explicit = true;
+  return refitRxPowerSavingConfig();
+}
+
+// Fits the kept configuration to the SF/BW the radio runs and puts it in force. The kept
+// copy is not altered, so a level that does not fit one SF/BW is back at the next that does.
+bool RadioLibWrapper::refitRxPowerSavingConfig() {
+  if (_rx_ps_sf == 0) return true;   // before the first setParams(): it will come through here again
+  RxPowerSavingConfig fitted = _rx_ps_config;
+  normalizeRxPowerSavingConfig(&fitted, _rx_ps_sf, _rx_ps_bw, rxPowerSavingCaptureCostSymbols(),
+                               rxPowerSavingTransitionUs());
+  return applyRxPowerSaving(fitted.enabled != 0, fitted.rx_us, fitted.sleep_us);
+}
+
+bool RadioLibWrapper::getRxPowerSavingRadioParams(uint8_t* sf, float* bw) const {
+  if (_rx_ps_sf == 0) return false;
+  *sf = _rx_ps_sf;
+  *bw = _rx_ps_bw;
+  return true;
+}
+
+bool RadioLibWrapper::applyRxPowerSaving(bool enabled, uint32_t rx_us, uint32_t sleep_us) {
+  if (!isValidRxPowerSavingPeriod(rx_us) || !isValidRxPowerSavingPeriod(sleep_us)) return false;
+  if (enabled && !supportsRxPowerSaving()) return false;
+
+  _rx_ps_enabled = enabled;
+  _rx_ps_rx_us = rx_us;
+  _rx_ps_sleep_us = sleep_us;
+  _rx_ps_last_error = RADIOLIB_ERR_NONE;
+  _rx_ps_arm_retry.reset();   // new config, give the hardware a fresh chance
+  requestRestartRecv();
+  return true;
+}
+
+RxPowerSavingStatus RadioLibWrapper::getRxPowerSavingStatus() const {
+  RxPowerSavingStatus status;
+  status.supported = supportsRxPowerSaving();
+  status.armed = _rx_ps_armed;
+  status.last_error = _rx_ps_last_error;
+  status.arm_failures = n_rx_ps_arm_failures;
+  status.effective_rx_us = _rx_ps_eff_rx_us;
+  status.effective_sleep_us = _rx_ps_eff_sleep_us;
+  return status;
 }
 
 bool RadioLibWrapper::isInRecvMode() const {
@@ -185,20 +426,26 @@ bool RadioLibWrapper::isInRecvMode() const {
 int RadioLibWrapper::recvRaw(uint8_t* bytes, int sz) {
   int len = 0;
   if (state & STATE_INT_READY) {
-    len = _radio->getPacketLength();
-    if (len > 0) {
-      if (len > sz) { len = sz; }
-      int err = _radio->readData(bytes, len);
-      if (err == RADIOLIB_ERR_NONE && !lastRxHadCRC()) {
-        err = RADIOLIB_ERR_LORA_HEADER_DAMAGED;  // header says no CRC, so the payload was never checked
-      }
-      if (err != RADIOLIB_ERR_NONE) {
-        MESH_DEBUG_PRINTLN("RadioLibWrapper: error: readData(%d)", err);
-        len = 0;
-        n_recv_errors++;
-      } else {
-      //  Serial.print("  readData() -> "); Serial.println(len);
-        n_recv++;
+    if (isPacketReady()) {
+      if (_rx_ps_armed) stopReceiveDutyCycle();
+      len = _radio->getPacketLength();
+      if (len > 0) {
+        if (len > sz) { len = sz; }
+        _last_snr = _radio->getSNR();
+        _last_rssi = _radio->getRSSI();
+        _last_metrics_valid = true;
+        int err = _radio->readData(bytes, len);
+        if (err == RADIOLIB_ERR_NONE && !lastRxHadCRC()) {
+          err = RADIOLIB_ERR_LORA_HEADER_DAMAGED;  // header says no CRC, so the payload was never checked
+        }
+        if (err != RADIOLIB_ERR_NONE) {
+          MESH_DEBUG_PRINTLN("RadioLibWrapper: error: readData(%d)", err);
+          len = 0;
+          n_recv_errors++;
+        } else {
+        //  Serial.print("  readData() -> "); Serial.println(len);
+          n_recv++;
+        }
       }
     }
     #if defined(USE_LR2021)
@@ -209,12 +456,7 @@ int RadioLibWrapper::recvRaw(uint8_t* bytes, int sz) {
   }
 
   if (state != STATE_RX) {
-    int err = _radio->startReceive();
-    if (err == RADIOLIB_ERR_NONE) {
-      state = STATE_RX;
-    } else {
-      MESH_DEBUG_PRINTLN("RadioLibWrapper: error: startReceive(%d)", err);
-    }
+    startRecv();
   }
   return len;
 }
@@ -224,6 +466,7 @@ uint32_t RadioLibWrapper::getEstAirtimeFor(int len_bytes) {
 }
 
 bool RadioLibWrapper::startSendRaw(const uint8_t* bytes, int len) {
+  if (_rx_ps_armed) stopReceiveDutyCycle();
   _board->onBeforeTransmit();
   int err = _radio->startTransmit((uint8_t *) bytes, len);
   if (err == RADIOLIB_ERR_NONE) {
@@ -263,13 +506,18 @@ bool RadioLibWrapper::isChannelActive() {
   // period. A real carrier lasts hundreds of milliseconds, so it comfortably survives both
   // reads; the second read only happens when the first was already over, so a free channel
   // still costs exactly one SPI transaction.
+  //
+  // While duty-cycling, BUSY marks the chip's sleep phase: an SPI read there would wake it and
+  // break the cycle, so each read is skipped then and the channel taken as free.
   if (_threshold != 0) {
     float limit = (float)(_noise_floor + _threshold);
-    if (getCurrentRSSI() > limit && getCurrentRSSI() > limit) return true;
+    if (!(_rx_ps_armed && isChipBusy()) && getCurrentRSSI() > limit &&
+        !(_rx_ps_armed && isChipBusy()) && getCurrentRSSI() > limit) return true;
   }
 
   // cad: hardware channel activity detection
   if (_cad_enabled) {
+    if (_rx_ps_armed) stopReceiveDutyCycle();
     int16_t result = performChannelScan();
     // scanChannel() triggers DIO interrupt (CAD done) which sets STATE_INT_READY
     // via setFlag() ISR. Clear it before restarting RX so recvRaw() doesn't
@@ -283,10 +531,12 @@ bool RadioLibWrapper::isChannelActive() {
 }
 
 float RadioLibWrapper::getLastRSSI() const {
-  return _radio->getRSSI();
+  if (_last_metrics_valid) return _last_rssi;
+  return _rx_ps_armed ? 0 : _radio->getRSSI();
 }
 float RadioLibWrapper::getLastSNR() const {
-  return _radio->getSNR();
+  if (_last_metrics_valid) return _last_snr;
+  return _rx_ps_armed ? 0 : _radio->getSNR();
 }
 
 // Approximate SNR threshold per SF for successful reception (based on Semtech datasheets)
@@ -344,5 +594,33 @@ bool RadioLibWrapper::prepareForSleep() {
   // Make sure the radio is actually in RX before the core idles, otherwise there
   // would be no DIO1 edge to wake it.
   if ((state & ~STATE_INT_READY) != STATE_RX) startRecv();
-  return (state & STATE_INT_READY) != 0 || state != STATE_RX;
+  // A noise floor calibration is sampled from the main loop, so it keeps the core awake too.
+  return (state & STATE_INT_READY) != 0 || state != STATE_RX || _nf_calib_active;
+}
+
+// Called by the duty-cycle capable wrappers from setParams(), once the new SF/BW are set.
+// A configuration kept for the application is fitted to them again. Otherwise the build
+// default, for firmware that never configures RXPS itself, is: it only holds until the
+// application calls setRxPowerSaving(), after which the setting is the application's
+// (a user choice, `off` included) and setParams() must not undo it.
+void RadioLibWrapper::applyDefaultRxPowerSaving(uint8_t sf, float bw) {
+  _rx_ps_sf = sf;
+  _rx_ps_bw = bw;
+  if (_rx_ps_has_config) {
+    refitRxPowerSavingConfig();
+    return;
+  }
+#if RX_POWERSAVING_BUILD_DEFAULT
+  if (_rx_ps_explicit) return;
+  uint32_t rx_us, sleep_us;
+  if (supportsRxPowerSaving() && calcRxPowerSavingLevel(
+      RX_POWERSAVING_BALANCED_LEVEL, sf, bw, RX_POWERSAVING_PROFILE_PREAMBLE,
+      &rx_us, &sleep_us, rxPowerSavingCaptureCostSymbols(), rxPowerSavingTransitionUs())) {
+    applyRxPowerSaving(true, rx_us, sleep_us);
+  } else {
+    applyRxPowerSaving(false, RX_POWERSAVING_DEFAULT_RX_US, RX_POWERSAVING_DEFAULT_SLEEP_US);
+  }
+#else
+  (void)sf; (void)bw;
+#endif
 }

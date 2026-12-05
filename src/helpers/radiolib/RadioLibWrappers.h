@@ -2,6 +2,7 @@
 
 #include <Mesh.h>
 #include <RadioLib.h>
+#include "RXPowerSaving.h"
 
 #ifdef USE_CC310_HW_CRYPTO
 #include <Adafruit_nRFCrypto.h>
@@ -11,7 +12,7 @@ struct PacketMillis {
   uint32_t payloadMillis;   // header-valid   -> rx-done deadline
 };
 
-class RadioLibWrapper : public mesh::Radio {
+class RadioLibWrapper : public mesh::Radio, public RxPowerSavingControl {
 protected:
   PhysicalLayer* _radio;
   mesh::MainBoard* _board;
@@ -25,8 +26,59 @@ protected:
   uint32_t _preamble_millis, _max_packet_millis;
   bool _mid_packet;
 
+  // RSSI/SNR of the last packet read, cached because the chip forgets them once the
+  // duty cycle is re-armed
+  float _last_rssi = 0, _last_snr = 0;
+  bool _last_metrics_valid = false;
+
+  bool _rx_ps_enabled = false;
+  bool _rx_ps_armed = false;
+  bool _rx_ps_explicit = false;   // set through setRxPowerSaving(): the build default no longer applies
+  uint32_t _rx_ps_rx_us = RX_POWERSAVING_DEFAULT_RX_US;
+  uint32_t _rx_ps_sleep_us = RX_POWERSAVING_DEFAULT_SLEEP_US;
+  uint32_t _rx_ps_eff_rx_us = 0;      // periods the driver actually armed with
+  uint32_t _rx_ps_eff_sleep_us = 0;
+  int16_t _rx_ps_last_error = RADIOLIB_ERR_NONE;
+  uint32_t n_rx_ps_arm_failures = 0;
+  RxPowerSavingArmRetryState _rx_ps_arm_retry;
+  // Configuration given through setRxPowerSavingConfig(), refitted on every setParams()
+  RxPowerSavingConfig _rx_ps_config;
+  bool _rx_ps_has_config = false;
+  uint8_t _rx_ps_sf = 0;          // SF/BW of the last setParams(); 0 = not known yet
+  float _rx_ps_bw = 0;
+
+  // RXPS noise floor calibration window (continuous RX, sampled from loop())
+  bool _nf_calib_active = false;
+  unsigned long _nf_last_calib = 0;
+  unsigned long _nf_calib_deadline = 0;
+  unsigned long _nf_sample_from = 0;
+
   void idle();
   void startRecv();
+  void requestRestartRecv();
+  bool isPacketPendingOrReceiving();
+  void prepareForRadioConfig();
+  bool applyRxPowerSaving(bool enabled, uint32_t rx_us, uint32_t sleep_us);
+  bool refitRxPowerSavingConfig();
+  void noiseFloorCalibCheck();
+  void beginNoiseFloorCalib(unsigned long now);
+  void endNoiseFloorCalib(unsigned long now);
+  int16_t startReceiveMode();
+  void stopReceiveDutyCycle();
+  // eff_rx_us/eff_sleep_us report the periods the driver really programmed,
+  // which may be clamped to satisfy a hardware constraint.
+  virtual int16_t armDutyCycle(RadioLibIrqFlags_t irq_flags,
+                               RadioLibIrqFlags_t irq_mask,
+                               uint32_t* eff_rx_us, uint32_t* eff_sleep_us) {
+    (void)irq_flags;
+    (void)irq_mask;
+    (void)eff_rx_us;
+    (void)eff_sleep_us;
+    return RADIOLIB_ERR_UNSUPPORTED;
+  }
+  virtual int16_t stopDutyCycleHardware() { return _radio->standby(); }
+  virtual bool isPacketReady();
+  virtual bool isChipBusy() { return false; }
   float packetScoreInt(float snr, int sf, int packet_len);
   virtual bool isReceivingPacket() =0;
   virtual bool lastRxHadCRC() { return true; }
@@ -51,7 +103,7 @@ public:
   }
 
   void begin() override;
-  virtual void powerOff() { _radio->sleep(); }
+  virtual void powerOff();
   int recvRaw(uint8_t* bytes, int sz) override;
   uint32_t getEstAirtimeFor(int len_bytes) override;
   bool startSendRaw(const uint8_t* bytes, int len) override;
@@ -59,6 +111,12 @@ public:
   void onSendFinished() override;
   bool isInRecvMode() const override;
   bool isChannelActive();
+  virtual bool supportsRxPowerSaving() const { return false; }
+  bool setRxPowerSaving(bool enabled, uint32_t rx_us, uint32_t sleep_us) override;
+  bool setRxPowerSavingConfig(const RxPowerSavingConfig& config) override;
+  bool getRxPowerSavingRadioParams(uint8_t* sf, float* bw) const override;
+  RxPowerSavingStatus getRxPowerSavingStatus() const override;
+  bool isRxPowerSavingCalibrationActive() const override { return _nf_calib_active; }
 
   bool isReceiving() override {
     if (isReceivingPacket()) {
@@ -74,6 +132,7 @@ public:
   uint32_t getMaxPacketMillis() const override { return _max_packet_millis; }
   uint32_t getPreambleMillis() const override { return _preamble_millis; }
   bool prepareForSleep();
+  void applyDefaultRxPowerSaving(uint8_t sf, float bw);
 
   virtual void setParams(float freq, float bw, uint8_t sf, uint8_t cr) = 0;
   uint32_t getRngSeed();
@@ -97,7 +156,12 @@ public:
   uint32_t getPacketsRecv() const { return n_recv; }
   uint32_t getPacketsRecvErrors() const { return n_recv_errors; }
   uint32_t getPacketsSent() const { return n_sent; }
-  void resetStats() { n_recv = n_sent = n_recv_errors = 0; }
+  void resetStats() {
+    n_recv = n_sent = n_recv_errors = n_rx_ps_arm_failures = 0;
+    // Clearing diagnostics also grants a fresh set of arm attempts. If they
+    // fail again, the normal three-failure continuous-RX fallback applies.
+    _rx_ps_arm_retry.reset();
+  }
 
   virtual float getLastRSSI() const override;
   virtual float getLastSNR() const override;
