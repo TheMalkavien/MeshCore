@@ -107,16 +107,16 @@ class MyMesh : public mesh::Mesh, public CommonCLICallbacks {
 #endif
   CayenneLPP telemetry;
   unsigned long set_radio_at, revert_radio_at;
-  float pending_freq;
-  float pending_bw;
-  uint8_t pending_sf;
-  uint8_t pending_cr;
   // RX power saving. Kept in its own file rather than in NodePrefs. Until the user
   // sets it (_rx_ps_user_set) the build default, if any, is left to the radio driver.
   RxPowerSavingConfig _rx_ps;
   bool _rx_ps_user_set;
   float _radio_bw;      // SF/BW the radio currently runs (differs from _prefs under tempradio)
   uint8_t _radio_sf;
+  float pending_freq;
+  float pending_bw;
+  uint8_t pending_sf;
+  uint8_t pending_cr;
   int  matching_peer_indexes[MAX_CLIENTS];
 #if defined(WITH_RS232_BRIDGE)
   RS232Bridge bridge;
