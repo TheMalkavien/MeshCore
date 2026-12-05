@@ -75,6 +75,8 @@ struct PendingPing {
   mesh::Identity target;
   mesh::Identity requester;
   uint8_t requester_path_hash_size;
+  bool req_has_region;       // the remote request matched a Region (flood); false = direct/unknown scope
+  uint16_t req_region_id;    // that Region's id (0 = wildcard), to scope flood replies like the request
   char cli_prefix[CommonCLI::MAX_CMD_PREFIX_LEN + 1];  // reflected back on async replies
   uint16_t count;            // total pings requested
   uint16_t seq;              // current ping number (1-based) = pings sent so far
@@ -235,6 +237,7 @@ protected:
   void onControlDataRecv(mesh::Packet* packet) override;
 
   void sendFloodReply(mesh::Packet* packet, unsigned long delay_millis, uint8_t path_hash_size);
+  void sendFloodReplyFor(const RegionEntry* req_region, mesh::Packet* packet, unsigned long delay_millis, uint8_t path_hash_size);
 
 public:
   MyMesh(mesh::MainBoard& board, mesh::Radio& radio, mesh::MillisecondClock& ms, mesh::RNG& rng, mesh::RTCClock& rtc, mesh::MeshTables& tables);

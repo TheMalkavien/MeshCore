@@ -193,6 +193,9 @@ bool MyMesh::startPingSession(const mesh::Identity& target, uint16_t count, bool
   pending_ping.target = target;
   pending_ping.requester = active_cli_client ? active_cli_client->id : self_id;
   pending_ping.requester_path_hash_size = active_cli_path_hash_size > 0 ? active_cli_path_hash_size : PATH_HASH_SIZE;
+  // Region of the request, kept by id for the async replies: recv_pkt_region is per-packet state
+  pending_ping.req_has_region = reply_remote && recv_pkt_region != NULL;
+  pending_ping.req_region_id = pending_ping.req_has_region ? recv_pkt_region->id : 0;
   StrHelper::strncpy(pending_ping.cli_prefix, cli_prefix ? cli_prefix : "", sizeof(pending_ping.cli_prefix));
   pending_ping.count = count;
   pending_ping.seq = 0;
@@ -368,7 +371,10 @@ void MyMesh::sendPingLine(bool summary) {
   auto pkt = createDatagram(PAYLOAD_TYPE_TXT_MSG, client->id, client->shared_secret, temp, 5 + text_len);
   if (pkt) {
     if (client->out_path_len == OUT_PATH_UNKNOWN) {
-      sendFlood(pkt, CLI_REPLY_DELAY_MILLIS, pending_ping.requester_path_hash_size);
+      // scope it like the request, as an immediate CLI reply would have been (a Region
+      // removed since then falls back to the default scope)
+      const RegionEntry* req_region = pending_ping.req_has_region ? region_map.findById(pending_ping.req_region_id) : NULL;
+      sendFloodReplyFor(req_region, pkt, CLI_REPLY_DELAY_MILLIS, pending_ping.requester_path_hash_size);
     } else {
       sendDirect(pkt, client->out_path, client->out_path_len, CLI_REPLY_DELAY_MILLIS);
     }
@@ -853,10 +859,16 @@ bool MyMesh::isLooped(const mesh::Packet* packet, const uint8_t max_counters[]) 
 }
 
 void MyMesh::sendFloodReply(mesh::Packet* packet, unsigned long delay_millis, uint8_t path_hash_size) {
+  sendFloodReplyFor(recv_pkt_region, packet, delay_millis, path_hash_size);
+}
+
+// Same, for a deferred reply: by then recv_pkt_region belongs to some later packet, so
+// the caller passes the Region its request matched (NULL = direct or unknown scope).
+void MyMesh::sendFloodReplyFor(const RegionEntry* req_region, mesh::Packet* packet, unsigned long delay_millis, uint8_t path_hash_size) {
   TransportKey req_scope;
-  bool is_wildcard = recv_pkt_region != NULL && recv_pkt_region->isWildcard();
-  bool req_scope_known = recv_pkt_region != NULL && !is_wildcard
-                      && region_map.getTransportKeysFor(*recv_pkt_region, &req_scope, 1) > 0;
+  bool is_wildcard = req_region != NULL && req_region->isWildcard();
+  bool req_scope_known = req_region != NULL && !is_wildcard
+                      && region_map.getTransportKeysFor(*req_region, &req_scope, 1) > 0;
 
   switch (mesh::chooseReplyScope(req_scope_known, is_wildcard, !default_scope.isNull())) {
     case mesh::REPLY_SCOPE_REQUEST:
