@@ -19,6 +19,17 @@ Import("env")  # noqa: F821  (injected by PlatformIO)
 
 PROJECT_DIR = env.subst("$PROJECT_DIR")  # noqa: F821
 
+# platformio.ini sets no default_envs, so a bare `pio run` walks every
+# environment, this one included - and a native build with nothing to compile
+# fails, with or without a host gcc. Asked to build rather than to run one of the
+# targets below, there is nothing to do: say so and succeed, before the native
+# platform gets to look for a compiler. Setting default_envs instead would change
+# what a bare `pio run` builds for everyone.
+if not COMMAND_LINE_TARGETS:  # noqa: F821  (SCons global, like Import)
+    print("[env:stack] builds no firmware - it only carries the stack-* targets "
+          "(pio run -e stack -t stack-check). Nothing to do.")
+    env.Exit(0)  # noqa: F821
+
 # Environments the integration is proven against. Keep in step with the
 # build-integration matrix in .github/workflows/stack-check.yml.
 INTEGRATION_ENVS = [
