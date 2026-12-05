@@ -81,7 +81,8 @@ struct PendingPing {
   uint16_t count;            // total pings requested
   uint16_t seq;              // current ping number (1-based) = pings sent so far
   uint16_t recv;             // successful responses so far
-  unsigned long next_at;     // remote pacing: when to fire the next ping (0 = none scheduled)
+  bool next_pending;         // the next ping is scheduled, at next_at (a millis value of 0 is a valid deadline)
+  unsigned long next_at;     // pacing: when to fire the next ping, valid only while next_pending
 
   // --- aggregate stats over the session ---
   unsigned long rtt_sum, rtt_min, rtt_max;   // ms
