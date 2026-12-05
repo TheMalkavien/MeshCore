@@ -13,7 +13,7 @@ namespace mesh {
 #define MIN_TX_BUDGET_AIRTIME_DIV  2      // require at least 1/N of estimated airtime as budget before TX
 
 #define CAD_FAIL_MAX_DURATION_FLOOR      4000   // legacy fixed value, kept as the floor at fast presets
-#define CAD_FAIL_MAX_DURATION_CEIL      12000   // a preset slower than this cannot be rescued by waiting
+#define CAD_FAIL_MAX_DURATION_CEIL      30000   // sanity bound only: the deadline follows the radio up to here
 #define CHANNEL_BUSY_MAX_DURATION_FLOOR   400   // a bare preamble detect never justifies more than this
 #define CAD_RETRY_MAX_SHIFT                 2   // busy backoff tops out at 4x the base retry delay
 #define CAD_RETRY_MAX_DELAY              1000   // ...and never waits longer than this between two probes
@@ -85,6 +85,9 @@ uint32_t Dispatcher::getCADFailMaxDuration() const {
   if (t == 0) return CAD_FAIL_MAX_DURATION_FLOOR;   // radio cannot say: keep the legacy 4s
   t += t / 8 + 250;
   if (t < CAD_FAIL_MAX_DURATION_FLOOR) t = CAD_FAIL_MAX_DURATION_FLOOR;
+  // No tight cap. Truncating below the radio's figure breaks the invariant above for exactly
+  // the slow presets that need it most (the radio's figure assumes the slowest coding rate,
+  // so SF12/BW125 is already past 12s). The ceiling only guards against a nonsense value.
   if (t > CAD_FAIL_MAX_DURATION_CEIL) t = CAD_FAIL_MAX_DURATION_CEIL;
   return t;
 }
