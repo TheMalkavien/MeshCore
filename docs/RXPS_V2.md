@@ -55,8 +55,8 @@ are unchanged. `get rxps` reports desired/effective mode, errors and arm failure
 
 The repeater accepts the same `get rxps` / `set rxps ...` commands, over serial
 and as an admin remote command. Its setting is stored in a separate `/rxps` file
-(the NodePrefs formats are unchanged) and is re-fitted to the SF/BW in force,
-`tempradio` included. Until a first `set rxps ...` there is no file and the build
+(the NodePrefs formats are unchanged). The radio driver keeps it and re-fits it
+to the SF/BW of every `setParams()`, `tempradio` included. Until a first `set rxps ...` there is no file and the build
 default, if any, applies; the first one - `set rxps off` included - takes over
 for good, across reboots. Room server and sensor firmware have no RXPS command:
 they only get the build default.

@@ -41,6 +41,11 @@ protected:
   int16_t _rx_ps_last_error = RADIOLIB_ERR_NONE;
   uint32_t n_rx_ps_arm_failures = 0;
   RxPowerSavingArmRetryState _rx_ps_arm_retry;
+  // Configuration given through setRxPowerSavingConfig(), refitted on every setParams()
+  RxPowerSavingConfig _rx_ps_config;
+  bool _rx_ps_has_config = false;
+  uint8_t _rx_ps_sf = 0;          // SF/BW of the last setParams(); 0 = not known yet
+  float _rx_ps_bw = 0;
 
   // RXPS noise floor calibration window (continuous RX, sampled from loop())
   bool _nf_calib_active = false;
@@ -54,6 +59,7 @@ protected:
   bool isPacketPendingOrReceiving();
   void prepareForRadioConfig();
   bool applyRxPowerSaving(bool enabled, uint32_t rx_us, uint32_t sleep_us);
+  bool refitRxPowerSavingConfig();
   void noiseFloorCalibCheck();
   void beginNoiseFloorCalib(unsigned long now);
   void endNoiseFloorCalib(unsigned long now);
@@ -107,6 +113,8 @@ public:
   bool isChannelActive();
   virtual bool supportsRxPowerSaving() const { return false; }
   bool setRxPowerSaving(bool enabled, uint32_t rx_us, uint32_t sleep_us) override;
+  bool setRxPowerSavingConfig(const RxPowerSavingConfig& config) override;
+  bool getRxPowerSavingRadioParams(uint8_t* sf, float* bw) const override;
   RxPowerSavingStatus getRxPowerSavingStatus() const override;
   bool isRxPowerSavingCalibrationActive() const override { return _nf_calib_active; }
 
