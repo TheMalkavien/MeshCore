@@ -1,4 +1,5 @@
 #include "TxtDataHelpers.h"
+#include <ctype.h>
 
 void StrHelper::strncpy(char* dest, const char* src, size_t buf_sz) {
   while (buf_sz > 1 && *src) {
@@ -176,4 +177,20 @@ uint32_t StrHelper::fromHex(const char* src) {
     src++;
   }
   return n;
+}
+
+uint8_t StrHelper::cliPrefixLen(const char* command) {
+  if (command == NULL) return 0;
+
+  uint8_t n = 0;
+  while (n < CLI_PREFIX_MAX_LEN - 1 && isxdigit((unsigned char) command[n])) n++;
+
+  // Hex token of any length. A single hex char cannot be told apart from a real
+  // command, and the command itself must not be empty once the prefix is gone.
+  if (n >= 2 && command[n] == '|' && command[n+1] != 0) return n + 1;
+
+  // Upstream form: exactly two chars of any kind, then '|'.
+  if (command[0] != 0 && command[1] != 0 && command[2] == '|' && command[3] != 0) return 3;
+
+  return 0;
 }

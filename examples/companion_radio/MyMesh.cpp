@@ -2070,11 +2070,12 @@ void MyMesh::enterCLIRescue() {
 bool MyMesh::handleCommand(const char* command, uint32_t sender_timestamp, char* reply) {
   while (*command == ' ') command++; // skip leading spaces
 
-  if (strlen(command) > 4 && command[2] == '|') { // optional prefix (for companion radio CLI)
-    memcpy(reply, command, 3);                    // reflect the prefix back
-    reply += 3;
+  uint8_t prefix_len = StrHelper::cliPrefixLen(command);  // optional prefix (for companion radio CLI)
+  if (prefix_len > 0) {
+    memcpy(reply, command, prefix_len);           // reflect the prefix back
+    reply += prefix_len;
     *reply = 0;
-    command += 3;
+    command += prefix_len;
   }
 
   if (_prefs.getRadioPrefs()->handleCommand(command, sender_timestamp, reply)) {  // is radio CLI command?
