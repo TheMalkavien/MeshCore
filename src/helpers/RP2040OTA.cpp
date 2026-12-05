@@ -5,9 +5,13 @@
 #include <Arduino.h>
 #include <LittleFS.h>
 #include <Updater.h>
+#if __has_include(<pico_base/pico/ota_command.h>)
+  #include <pico_base/pico/ota_command.h>   // _OTA_COMMAND_FILE, as PicoOTA and the OTA stub use it
+#endif
 #include <ctype.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 
 #define OTA_CMD_MAX_CHUNK_BYTES  160
 #define OTA_PROGRESS_LOG_STEP_BYTES 4096
@@ -42,9 +46,22 @@
   #define RP2040_OTA_STAGE_BUFFER_BYTES 16384
 #endif
 
+// Stage ranges are stored as uint16_t offsets into the buffer (end inclusive of
+// the buffer size itself).
+static_assert(RP2040_OTA_STAGE_BUFFER_BYTES <= 65535,
+              "stage buffer must fit StageRange's uint16_t offsets");
+
 // The Updater library's own internal buffer: flash gels happen at this
 // granularity when staging is unavailable.
 #define OTA_UPDATER_INTERNAL_BLOCK 4096
+
+// The two files the framework works with: Update stores the image in the first
+// and, on a verified 'end', PicoOTA writes the second - the command the OTA stub
+// executes at the next boot, copying the image over the application.
+#define OTA_IMAGE_FILE "firmware.bin"   // fixed by the framework's Updater
+#ifndef _OTA_COMMAND_FILE
+  #define _OTA_COMMAND_FILE "otacommand.bin"
+#endif
 
 // Off by default: these go to USB Serial, and a host that holds the port open
 // without reading makes each print block for up to a second - mid-transfer,
@@ -71,7 +88,11 @@ RP2040OTAController::RP2040OTAController() {
 void RP2040OTAController::clearState() {
   _armed = false;
   _active = false;
+  _staged = false;
+  _reboot_grace = false;
   _awaiting_reboot_since = 0;
+  _begin_has_md5 = false;
+  _begin_md5[0] = 0;
   _expected_size = 0;
   _received_size = 0;
   _next_progress_log = 0;
@@ -209,7 +230,7 @@ void RP2040OTAController::buildStatus(char reply[], uint8_t bitmap_chunk) {
     } else {
       appendMissList(reply, 140);
     }
-  } else if (_awaiting_reboot_since != 0) {
+  } else if (_staged) {
     strcpy(reply, "OTA staged, reboot now");
   } else if (_armed) {
     strcpy(reply, "OTA armed");
@@ -264,7 +285,7 @@ bool RP2040OTAController::checkImageVectors(char reply[]) {
   snprintf(_last_error, sizeof(_last_error), "Err - wrong image: vtor %08lx, node %08lx",
            (unsigned long) image_vtor, (unsigned long) node_vtor);
   OTA_DEBUG_PRINTLN("%s", _last_error);
-  abortUpdate();
+  discardUpdate();
   clearState();
   strcpy(reply, _last_error);
   return false;
@@ -274,9 +295,17 @@ size_t RP2040OTAController::flushBlockBytes() const {
   return _stage_size > 0 ? _stage_size : OTA_UPDATER_INTERNAL_BLOCK;
 }
 
+// One-shot: once the window has elapsed the flag is dropped for good, so the
+// comparison is never evaluated again after millis() has wrapped.
+bool RP2040OTAController::rebootGraceActive() const {
+  if (!_reboot_grace) return false;
+  if ((uint32_t)(millis() - _awaiting_reboot_since) < RP2040_OTA_REBOOT_GRACE_MS) return true;
+  _reboot_grace = false;
+  return false;
+}
+
 bool RP2040OTAController::isSleepInhibited() const {
-  if (_awaiting_reboot_since != 0
-      && (uint32_t)(millis() - _awaiting_reboot_since) < RP2040_OTA_REBOOT_GRACE_MS) {
+  if (rebootGraceActive()) {
     return true;
   }
   return (_armed || _active) && !sessionExpired();
@@ -290,8 +319,57 @@ bool RP2040OTAController::sessionExpired() const {
 void RP2040OTAController::expireIfIdle() {
   if (!sessionExpired()) return;
   OTA_DEBUG_PRINTLN("session idle > %lu ms, auto-abort", (unsigned long) RP2040_OTA_SESSION_TIMEOUT_MS);
-  abortUpdate();
+  discardUpdate();
   clearState();
+}
+
+void RP2040OTAController::tick() {
+  rebootGraceActive();   // retires an elapsed reboot grace even if nobody asks isSleepInhibited()
+  if (_armed || _active) expireIfIdle();
+}
+
+// True when the command file holds a command the OTA stub would still act on.
+// Its mere presence proves nothing: after flashing, the stub erases the file's
+// data block behind LittleFS's back, so a spent command still has its directory
+// entry and reads back as 0xFF. Same signature test as the stub's has_ota().
+static bool otaCommandArmed() {
+  File f = LittleFS.open(_OTA_COMMAND_FILE, "r");   // invalid when the fs is not mounted
+  if (!f) return false;
+  uint8_t sign[8];
+  bool armed = f.read(sign, sizeof(sign)) == (int) sizeof(sign) && memcmp(sign, "Pico OTA", sizeof(sign)) == 0;
+  f.close();
+  return armed;
+}
+
+void RP2040OTAController::cleanupAfterBoot() {
+  // Meant for boot; called any later it must not touch a live or staged update.
+  if (_armed || _active || _staged || Update.isRunning()) return;
+  // The stock OTA stub only runs when the image sits at the start of flash.
+  // There, a command still armed once the application is up is one the stub
+  // did not get through: leave it and its image alone. Behind another
+  // bootloader (UART bootloader, dual OTA shim) nothing ever executes a stock
+  // command, and whatever does consume firmware.bin did so before this
+  // application started - so the leftovers are always dead weight.
+  const bool stock_layout = ((uintptr_t) __flash_binary_start == 0x10000000u);
+  if (stock_layout && otaCommandArmed()) return;
+  // Both are no-ops (no flash write) when the file is absent, and fail harmlessly
+  // when LittleFS is not mounted. The image is otherwise never reclaimed: it
+  // would keep a firmware's worth of the small filesystem busy until the next OTA.
+  LittleFS.remove(_OTA_COMMAND_FILE);   // spent command, if any
+  LittleFS.remove(OTA_IMAGE_FILE);
+}
+
+// Abandons the update and everything it left on the filesystem. The command goes
+// first: while it is armed the stub flashes whatever firmware.bin holds at the
+// next boot, and a power cut between the two removals must not leave it pointing
+// at a missing or partial image. Never used after a successful 'end' - the stub
+// needs both files at the reboot. Update may still hold firmware.bin open (it
+// only closes it on success); LittleFS detaches such a handle on removal, and
+// its blocks are released when the next Update.begin() replaces it.
+void RP2040OTAController::discardUpdate() {
+  abortUpdate();
+  LittleFS.remove(_OTA_COMMAND_FILE);
+  LittleFS.remove(OTA_IMAGE_FILE);
 }
 
 void RP2040OTAController::abortUpdate() {
@@ -300,8 +378,10 @@ void RP2040OTAController::abortUpdate() {
   // if no MD5 mismatch stops it, stages the truncated image for flashing on
   // the next boot. end(false) takes the reset path mid-transfer. If the
   // transfer happens to be 100% received, the poisoned MD5 below forces the
-  // verification to fail; the framework's MD5-mismatch branch skips _reset(),
-  // so a second end() is needed to clear that error state.
+  // verification to fail. In arduino-pico 5.6.0 every failure goes through
+  // _setError(), which resets the Updater, so one end() always leaves it idle;
+  // the second one is only a guard for a framework whose MD5-mismatch branch
+  // would return without resetting.
   if (!Update.isRunning()) {
     Update.clearError();
     return;
@@ -373,6 +453,11 @@ bool RP2040OTAController::startSession(const char *id, char reply[]) {
     return true;
   }
 
+  // A new session supersedes an image staged earlier but not yet rebooted into:
+  // left armed, its command would make a reset in the middle of this transfer
+  // flash the half-written firmware.bin. Removing a leftover image here also
+  // makes the free space reported below the space 'begin' will really have.
+  discardUpdate();
   clearState();
   _last_error[0] = 0;
   _armed = true;
@@ -421,7 +506,9 @@ bool RP2040OTAController::handleCommand(const char *command, char reply[]) {
   }
 
   if (strncmp(sub, "abort", 5) == 0 && (sub[5] == 0 || sub[5] == ' ')) {
-    abortUpdate();
+    // Also disarms an image already staged by 'end': 'aborted' must mean that
+    // the next reboot flashes nothing.
+    discardUpdate();
     clearState();
     OTA_DEBUG_PRINTLN("aborted");
     strcpy(reply, "OK - OTA aborted");
@@ -434,7 +521,10 @@ bool RP2040OTAController::handleCommand(const char *command, char reply[]) {
       strcpy(reply, "Err - run 'start ota' first");
       return true;
     }
-    if (Update.isRunning()) {
+    // A 'begin' whose reply was lost is sent again. As long as no data has been
+    // received it may be that repeat: decided below, once its parameters are known.
+    const bool maybe_repeat = _active && _received_size == 0 && _stage_range_count == 0;
+    if (Update.isRunning() && !maybe_repeat) {
       OTA_DEBUG_PRINTLN("begin rejected: OTA already running");
       strcpy(reply, "Err - OTA already running");
       return true;
@@ -532,6 +622,26 @@ bool RP2040OTAController::handleCommand(const char *command, char reply[]) {
       }
     }
 
+    if (Update.isRunning()) {
+      if (_expected_size == (size_t) size_ul && _ack_every_chunks == ack_every
+          && _begin_has_md5 == has_md5 && (!has_md5 || strcasecmp(_begin_md5, md5) == 0)) {
+        OTA_DEBUG_PRINTLN("begin repeated: same parameters, nothing received yet");
+        strcpy(reply, "OK - OTA begin");
+        return true;
+      }
+      OTA_DEBUG_PRINTLN("begin rejected: OTA already running");
+      strcpy(reply, "Err - OTA already running");
+      return true;
+    }
+
+    // Nothing of an earlier update may survive into this one (see startSession,
+    // which normally did this already). The old image has to be removed, not
+    // just truncated by Update.begin(): until the new file is first synced -
+    // which Update only does at 'end' - LittleFS still counts the old blocks as
+    // used, and a transfer that fits would run out of space.
+    LittleFS.remove(_OTA_COMMAND_FILE);
+    LittleFS.remove(OTA_IMAGE_FILE);
+
     if (!Update.begin((size_t) size_ul, U_FLASH)) {
       sprintf(reply, "Err - begin failed (%u)", (uint32_t) Update.getError());
       OTA_DEBUG_PRINTLN("begin failed, err=%u", (uint32_t) Update.getError());
@@ -539,8 +649,32 @@ bool RP2040OTAController::handleCommand(const char *command, char reply[]) {
       return true;
     }
 
+    // Update.begin() only compares the image with the size of the whole
+    // filesystem; what matters is what the node's own files leave free, or the
+    // transfer fails at its very end. Measured after Update.begin() on purpose:
+    // that is where the handle of an earlier aborted transfer is finally closed
+    // and its blocks stop counting as used. Room is needed for the image, its
+    // block-list overhead (2 words per block on average) and the one block of
+    // the OTA command written at 'end'.
+    FSInfo fs_info;
+    if (LittleFS.info(fs_info) && fs_info.blockSize > 0) {
+      const uint64_t free_bytes = fs_info.totalBytes > fs_info.usedBytes
+                                ? fs_info.totalBytes - fs_info.usedBytes : 0;
+      const uint64_t image_bytes = (uint64_t) size_ul + size_ul / 256;
+      const uint64_t need_bytes = ((image_bytes + fs_info.blockSize - 1) / fs_info.blockSize + 1)
+                                * fs_info.blockSize;
+      if (need_bytes > free_bytes) {
+        OTA_DEBUG_PRINTLN("begin rejected: need %lu B, %lu B free",
+                          (unsigned long) need_bytes, (unsigned long) free_bytes);
+        discardUpdate();
+        clearState();
+        sprintf(reply, "Err - begin failed (%u)", (uint32_t) UPDATE_ERROR_SPACE);
+        return true;
+      }
+    }
+
     if (has_md5 && !Update.setMD5(md5)) {
-      abortUpdate();
+      discardUpdate();
       clearState();
       OTA_DEBUG_PRINTLN("begin failed: invalid md5 format");
       strcpy(reply, "Err - invalid MD5");
@@ -555,6 +689,8 @@ bool RP2040OTAController::handleCommand(const char *command, char reply[]) {
     _next_progress_log = OTA_PROGRESS_LOG_STEP_BYTES;
     _ack_every_chunks = ack_every;
     _chunks_since_ack = 0;
+    _begin_has_md5 = has_md5;
+    memcpy(_begin_md5, md5, sizeof(_begin_md5));
     OTA_DEBUG_PRINTLN("begin ok, size=%lu md5=%s ack_every=%u",
                       (unsigned long) _expected_size,
                       has_md5 ? md5 : "(none)",
@@ -622,7 +758,7 @@ bool RP2040OTAController::handleCommand(const char *command, char reply[]) {
       // client then retries. Answering the retry with 'not started' would fail
       // a transfer that in fact succeeded, so a repeat of 'end' while an image
       // is staged simply repeats the answer.
-      if (!_active && _awaiting_reboot_since != 0) {
+      if (!_active && _staged) {
         OTA_DEBUG_PRINTLN("end repeated: image already staged");
         strcpy(reply, "OK - OTA staged, reboot now");
         return true;
@@ -644,18 +780,38 @@ bool RP2040OTAController::handleCommand(const char *command, char reply[]) {
     }
 
     if (!Update.end(false)) {
-      sprintf(reply, "Err - end failed (%u)", (uint32_t) Update.getError());
-      OTA_DEBUG_PRINTLN("end failed, err=%u", (uint32_t) Update.getError());
+      uint32_t err = (uint32_t) Update.getError();
+      sprintf(reply, "Err - end failed (%u)", err);
+      OTA_DEBUG_PRINTLN("end failed, err=%u", err);
+      // The rejected image is of no use and would keep the filesystem full;
+      // going through the abort path also guarantees the Updater is idle, so
+      // the next 'start ota' is accepted without a manual 'ota abort'.
+      discardUpdate();
       clearState();
       return true;
     }
 
+#if !defined(MLK_DUAL_OTA)   // that layout replaces the stock command with its own right here
+    // Update.end() ignores the result of PicoOTA's commit: on a full filesystem
+    // it reports success with no command written, and the reboot would then
+    // flash nothing while the client was told 'staged'. Reported with the
+    // Updater's own 'no space' code, the only way that commit fails.
+    if (!otaCommandArmed()) {
+      OTA_DEBUG_PRINTLN("end failed: OTA command not written");
+      sprintf(reply, "Err - end failed (%u)", (uint32_t) UPDATE_ERROR_SPACE);
+      discardUpdate();
+      clearState();
+      return true;
+    }
+#endif
+
     OTA_DEBUG_PRINTLN("end ok, image staged");
     clearState();
+    _staged = true;
     // Stay at the active profile for the reboot command that follows
     // (see RP2040_OTA_REBOOT_GRACE_MS).
     _awaiting_reboot_since = millis();
-    if (_awaiting_reboot_since == 0) _awaiting_reboot_since = 1;   // 0 means 'not waiting'
+    _reboot_grace = true;
     strcpy(reply, "OK - OTA staged, reboot now");
     return true;
   }
@@ -676,7 +832,9 @@ bool RP2040OTAController::writeChunk(size_t offset, const uint8_t *chunk, size_t
     strcpy(reply, "Err - empty OTA chunk");
     return true;
   }
-  if (offset + chunk_len > _expected_size) {
+  // Written so that it cannot wrap: 'offset' comes straight from the packet, and
+  // offset + chunk_len past 2^32 would otherwise pass as a small in-range value.
+  if (chunk_len > _expected_size || offset > _expected_size - chunk_len) {
     OTA_DEBUG_PRINTLN("write rejected: overflow");
     strcpy(reply, "Err - OTA overflow");
     return true;
@@ -786,7 +944,7 @@ bool RP2040OTAController::writeToUpdater(const uint8_t *data, size_t len, char r
   size_t written = Update.write((uint8_t *) data, len);
   if (written != len) {
     uint32_t err = (uint32_t) Update.getError();
-    abortUpdate();
+    discardUpdate();   // a partial image is useless and may be what filled the filesystem
     sprintf(reply, "Err - write failed (%u)", err);
     OTA_DEBUG_PRINTLN("write failed at %lu, err=%u", (unsigned long) _received_size, err);
     clearState();
