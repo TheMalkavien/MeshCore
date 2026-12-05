@@ -473,8 +473,8 @@ void CommonCLI::handleSetCmd(uint32_t sender_timestamp, char* command, char* rep
     strcpy(reply, "OK");
   } else if (memcmp(config, "flood.advert.interval ", 22) == 0) {
     int hours = _atoi(&config[22]);
-    if (hours < 0 || hours > 168) {   // 0 = disabled; reject negatives (would wrap in uint8_t) and >168
-      strcpy(reply, "Error: interval range is 0-168 hours (0 = off)");
+    if (hours < 0 || (hours > 0 && hours < 3) || (hours > 168)) {   // 0 = off; < 0 is a huge value that wrapped the int
+      strcpy(reply, "Error: interval range is 3-168 hours");
     } else {
       _prefs->flood_advert_interval = (uint8_t)(hours);
       _callbacks->updateFloodAdvertTimer();
