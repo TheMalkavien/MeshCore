@@ -2,8 +2,11 @@
 
 This document describes the firmware-update protocol a repeater speaks over the mesh
 ("LoRa OTA"), as implemented by the repeater firmware (`examples/simple_repeater`) and
-the per-platform controllers (`src/helpers/RP2040OTA.cpp`, `src/helpers/ESP32OTA.cpp`,
-`src/helpers/nrf52/NRF52OTA.cpp`).
+`src/helpers/LoRaOTASession.cpp`. That class holds everything described here and is
+the same on every platform; the per-platform controllers derived from it
+(`src/helpers/RP2040OTA.cpp`, `src/helpers/ESP32OTA.cpp`,
+`src/helpers/nrf52/NRF52OTA.cpp`) only decide where the bytes go and how the image is
+validated. Where a reply or a behaviour is specific to a platform, it is said so.
 
 A client (typically a web tool driving a companion radio) logs in to the target as
 **admin**, optionally moves both ends to a faster temporary radio preset, opens a
@@ -34,7 +37,7 @@ or typed on the serial console:
 
 ```
 start ota
-ota begin <size> [<md5>] [<ack_every>]
+ota begin <size> <md5> [<ack_every>]
 ota write [<offset>] <hex>
 ota status
 ota end
@@ -49,7 +52,9 @@ to commands.
 
 - `size`: decimal number of bytes that will be transmitted (for a gzip image: the
   size of the gzip stream, not of the decompressed image). Must be > 0.
-- `md5`: optional, exactly 32 hex characters, MD5 of the transmitted bytes.
+- `md5`: exactly 32 hex characters, MD5 of the transmitted bytes. Mandatory: a BEGIN
+  without it is answered `Err - MD5 required` (every published client has always sent
+  it; without it nothing would check that what was staged is what was sent).
 - `ack_every`: optional, 1..64, default 1. In text transport an in-order `ota write`
   is answered `OK` once every `ack_every` chunks (and always on the last chunk); the
   others get no reply.
@@ -82,7 +87,7 @@ RESPONSE payload:
 | Opcode | Name   | Data | Reply |
 |--------|--------|------|-------|
 | 1 | START  | none | as `start ota` |
-| 2 | BEGIN  | `size:u32 LE`, `ack_every:u8` (1..64), optional `md5:16 raw bytes` | as `ota begin` |
+| 2 | BEGIN  | `size:u32 LE`, `ack_every:u8` (1..64), `md5:16 raw bytes` | as `ota begin` |
 | 3 | WRITE  | `offset:u32 LE`, `len:u8` (1..160), `len` chunk bytes | **never replied** |
 | 4 | END    | none | as `ota end` |
 | 5 | STATUS | none, or `flags:u8`, `chunk:u8` | as `ota status` |
@@ -91,8 +96,8 @@ RESPONSE payload:
 Notes:
 
 - All integers are little-endian. Because of the cipher padding the receiver cannot
-  trust the datagram length: WRITE carries an explicit `len`, and BEGIN only reads the
-  MD5 when at least 21 data bytes are present.
+  trust the datagram length: WRITE carries an explicit `len`, and BEGIN takes the MD5
+  to be present when at least 21 data bytes are (otherwise `Err - MD5 required`).
 - `ack_every` is validated in BEGIN but has no effect in binary transport.
 - **WRITE is never answered**, neither `OK` nor an error. The radio is half-duplex: a
   reply in the middle of a burst would make the target deaf to the chunks that follow.
@@ -100,8 +105,8 @@ Notes:
   not advance the target's anti-replay counter, which is what lets the chunks of one
   burst arrive in any order.
 - STATUS `flags` bit 0 asks for the miss bitmap computed for chunks of `chunk` bytes
-  (see `mb=` below). It is only honoured by targets that advertise `mb=1` in the START
-  reply; other targets ignore the data and answer with the hole list.
+  (see `mb=` below). Targets that do not advertise `mb=1` (firmware older than the
+  shared receiver, on ESP32 and nRF52) ignore the data and answer with the hole list.
 - An unknown opcode is answered `Err - unknown OTA bin cmd`.
 - A request shorter than two bytes is answered `Err - bad OTA req`; a non-admin sender
   gets `Err - admin required`.
@@ -119,7 +124,7 @@ idle --START--> armed --BEGIN--> active --END (complete, verified)--> staged --r
 Opens (arms) a session and allocates the staging buffer. Reply:
 
 ```
-OK - OTA ready (<n>kB free, blk=<bytes>, gz=<0|1>, nack=miss)            ESP32, nRF52
+OK - OTA ready (<n>kB free, blk=<bytes>, gz=<0|1>, nack=miss, mb=1)      ESP32, nRF52
 OK - OTA ready (<n>kB free, blk=<bytes>, nack=miss, mb=1, vtor=<hex8>)   RP2040
 OK - OTA ready (blk=<bytes>, nack=miss, mb=1, vtor=<hex8>)               RP2040, free space unknown
 ```
@@ -130,18 +135,26 @@ OK - OTA ready (blk=<bytes>, nack=miss, mb=1, vtor=<hex8>)               RP2040,
 | `blk=` | Block size in bytes: the receive window, and the cadence at which the client must checkpoint with STATUS. 16384 on RP2040 and ESP32 (4096 if the staging buffer could not be allocated), one flash page on nRF52 |
 | `gz=` | `1`: a gzip stream is accepted (mandatory on nRF52). `0`: send the raw image. Absent: not advertised |
 | `nack=miss` | STATUS reports what is missing in the current block (selective repair) |
-| `mb=1` | STATUS can return the miss bitmap |
-| `vtor=` | Address of the node's vector table (hex). Lets the client refuse an image linked for another flash layout before sending it |
+| `mb=1` | STATUS can return the miss bitmap (every platform; ESP32 and nRF52 firmware older than the shared receiver did not have it) |
+| `vtor=` | RP2040: address of the node's vector table (hex). Lets the client refuse an image linked for another flash layout before sending it |
 
 START on a session that is already transferring answers `Err - OTA already running`.
 Other errors: `Err - no OTA partition`, `Err - LittleFS unavailable`.
 
 ### BEGIN
 
-Declares the size (and optionally the MD5) of the byte stream. Reply `OK - OTA begin`.
+Declares the size and the MD5 of the byte stream. Reply `OK - OTA begin`.
 Errors include `Err - run 'start ota' first`, `Err - OTA already running`,
-`Err - bad OTA size`, `Err - bad MD5 value`, `Err - ack_every range 1..64`,
-`Err - image too big`, `Err - begin failed (<code>)`.
+`Err - bad OTA size`, `Err - MD5 required`, `Err - bad MD5 value`,
+`Err - ack_every range 1..64`, `Err - image too big`, `Err - begin failed (<code>)`,
+`Err - no mem for gzip` (ESP32: the inflater is allocated here, so that a node short
+of memory says so before anything is sent).
+
+**BEGIN is idempotent** as long as not a single byte of the stream has been received:
+if the reply is lost and the client repeats the same BEGIN (same size, MD5 and
+`ack_every`), `OK - OTA begin` is returned again and nothing changes. A BEGIN with
+other parameters, or any BEGIN once data has arrived, is answered
+`Err - OTA already running`.
 
 Whether the stream is a gzip stream is detected from its first two bytes (`1f 8b`);
 it is not declared. On a gzip stream the MD5 covers the compressed bytes as
@@ -152,6 +165,10 @@ transmitted.
 Stores one chunk at an absolute offset of the stream. Errors (visible in text
 transport only): `Err - OTA not started`, `Err - empty OTA chunk`, `Err - OTA overflow`
 (chunk past the declared size), `Err - offset <o> expected <r>`, `Err - write failed (<code>)`.
+On RP2040 the first bytes of the image are checked as soon as they are in, and an
+image linked for another flash layout drops the session with
+`Err - wrong image: vtor <hex8>, node <hex8>` (then repeated by STATUS until the next
+START, since a binary WRITE has no reply to carry it).
 
 ### Block window and repair
 
@@ -171,7 +188,7 @@ it is complete (a flash write stalls the MCU, and a client waiting for a reply i
 silent, so nothing is lost), then answers:
 
 ```
-OTA active <received>/<expected> nack=miss blk=<bytes>[ miss=<off>+<len>,...][ mb=<base>:<chunk>:<hex>]
+OTA active <received>/<expected> nack=miss blk=<bytes>[ miss=<off>+<len>,...][ mb=<base>:<chunk>:<hex>][ mb=1][ md5=<hex32>]
 ```
 
 - `miss=`: holes of the current block as `<absolute offset>+<length>`, comma
@@ -183,6 +200,13 @@ OTA active <received>/<expected> nack=miss blk=<bytes>[ miss=<off>+<len>,...][ m
   a set bit means the slot is not completely received. Four slots per hex digit, least
   significant bit first. Unlike the hole list it is never cut short; it is left out
   altogether if it does not fit in the reply.
+- trailing `mb=1` and `md5=<hex32>`: the bitmap capability of the START reply and the
+  MD5 the session was opened with (BEGIN). They are for a client that resumes a session
+  it did not open in this run (START answered `Err - OTA already running`): it can keep
+  using the bitmap, and check that the session is for the image it is about to send.
+  Both come last and are left out, `md5=` first, when the reply has no room for them
+  (replies are kept under 150 characters). `mb=1` on its own is never a bitmap: a
+  bitmap always has the `<base>:<chunk>:<hex>` form.
 
 The client resends what is reported missing, asks again, and moves to the next block
 once `<received>` has reached the end of the block.
@@ -200,8 +224,8 @@ Err - ...                      RP2040: why the last session was dropped
 ### END
 
 Checks that `<received>` equals the declared size, flushes the last block, verifies
-the image (MD5 when given, gzip integrity; on nRF52 a full decompression dry run that
-takes several seconds) and stages it. Reply:
+the image (MD5, gzip integrity; on nRF52 a full decompression dry run that takes
+several seconds) and stages it. Reply:
 
 ```
 OK - OTA staged, reboot now
@@ -211,7 +235,8 @@ OK - OTA staged, reboot now
 image is staged, the same reply is returned. Errors include
 `Err - size mismatch (<received>/<expected>)`, `Err - MD5 mismatch`,
 `Err - gzip stream truncated`, `Err - gzip size mismatch`, `Err - end failed (<code>)`,
-`Err - OTA not started`.
+`Err - OTA not started`. An END that fails verification drops the session: a new START
+is needed.
 
 END does **not** reboot.
 
@@ -231,7 +256,7 @@ staged; the running firmware is untouched.
 
 | What | Value | Effect |
 |------|-------|--------|
-| Session idle | 5 min without any OTA command | Session discarded, as ABORT |
+| Session idle | 5 min without any OTA command | Session discarded and its buffers freed, by the node itself (no command needed) |
 | Reboot grace | 60 s after a successful END | Target stays awake, session still reported as staged |
 | OTA temporary preset idle | 2 min without OTA traffic | Radio returns to its configured parameters |
 | `tempradio` timeout | as requested, clamped to 1440 min | Radio returns to its configured parameters |
@@ -311,7 +336,9 @@ together in both directions.
 
 - Frame layouts, opcodes and existing reply strings never change.
 - No command gains a mandatory parameter. New parameters are optional and trailing
-  (`tempradio ...,ota`, the STATUS data bytes).
+  (`tempradio ...,ota`, the STATUS data bytes). The one exception is the MD5 of BEGIN,
+  optional in the first firmware and mandatory since: no published client ever left it
+  out.
 - New information is **appended** to replies as `key=value` fields. A client must
   ignore fields it does not know and must not depend on their order beyond what is
   documented here; it finds `<received>/<expected>` right after `OTA active`.

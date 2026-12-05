@@ -96,7 +96,7 @@ This document provides an overview of CLI commands that can be sent to MeshCore 
 
 ### Transfer a firmware image to an armed OTA session
 **Usage:**
-- `ota begin <size> [<md5>] [<ack_every>]`
+- `ota begin <size> <md5> [<ack_every>]`
 - `ota write [<offset>] <hex>`
 - `ota status`
 - `ota end`
@@ -106,7 +106,7 @@ This document provides an overview of CLI commands that can be sent to MeshCore 
 
 **Parameters:**
 - `size`: Number of bytes that will be sent, in decimal (the size of the gzip stream when one is sent)
-- `md5`: Optional MD5 of those bytes, 32 hex characters
+- `md5`: MD5 of those bytes, 32 hex characters (mandatory: without it the reply is `Err - MD5 required`)
 - `ack_every`: Optional, 1-64 (default 1): reply `OK` to one in-order `ota write` out of this many
 - `offset`: Optional byte offset of the chunk, in decimal; without it the chunk is taken as the next in-order one
 - `hex`: The chunk, hex encoded (at most 160 bytes once decoded)
