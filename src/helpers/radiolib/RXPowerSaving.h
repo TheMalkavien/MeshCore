@@ -87,18 +87,36 @@ static constexpr uint8_t RX_POWERSAVING_MAX_CONSEC_ARM_FAILURES = 3;
 static constexpr float RX_POWERSAVING_CAPTURE_COST_SYMBOLS = 6.0f;
 static constexpr float RX_POWERSAVING_CAPTURE_COST_SYMBOLS_LR11X0 = 8.0f;
 
+// RXPS is on out of the box for this build: asked for with RXPS_DEFAULT_ENABLED,
+// or implied by the RP2040 low-power profile unless RXPS_DEFAULT_ENABLED=0.
+#if (defined(RXPS_DEFAULT_ENABLED) && RXPS_DEFAULT_ENABLED) || \
+    (!defined(RXPS_DEFAULT_ENABLED) && defined(MLK_RP2040_LOWPOWER) && MLK_RP2040_LOWPOWER)
+  #define RX_POWERSAVING_BUILD_DEFAULT 1
+#else
+  #define RX_POWERSAVING_BUILD_DEFAULT 0
+#endif
+
 // TCXO startup delay handed to SetDIO3AsTCXOCtrl (SX126x DS 13.3.6) /
-// SetTcxoMode (LR11x0 UM 6.3.2). RadioLib defaults it to 5000 us and nothing
-// overrode it, so every board paid 5 ms on every duty-cycle wake whatever
-// crystal was fitted. Measured lowest working value on five modules: T096 400,
-// Tracker V2 300, Waveshare 150, ThinkNode M3 200, T1000-E 200 us - so 1600
-// keeps 4x margin over the worst of them.
+// SetTcxoMode (LR11x0 UM 6.3.2). RadioLib installs 5000 us, so a board pays
+// 5 ms on every duty-cycle wake whatever crystal is fitted. Measured lowest
+// working value on five modules: T096 400, Tracker V2 300, Waveshare 150,
+// ThinkNode M3 200, T1000-E 200 us - so 1600 keeps 4x margin over the worst.
 //
-// One knob for the whole tree, in `arduino_base`, because it is a property of
-// the parts MeshCore is built with rather than of any one board. A variant that
-// needs its own value defines it in its own build_flags and the later -D wins.
+// That is five boards, not the whole tree: a slower TCXO started with too short
+// a delay fails with XOSC_START_ERR at boot. So the knob is per board. The
+// variants of the five measured boards set -D MC_TCXO_DELAY_US=1600 in their
+// platformio.ini; a build that turns RXPS on by default gets 1600 too, since
+// the duty cycle is pointless with a 5 ms wake; everything else keeps RadioLib's
+// 5000 us and the stock init sequence (see CustomSX1262::applyMeshCoreTcxoDelay).
+// RXPS can still be enabled at run time on such a board: the sleep floor and the
+// timer guard follow the real delay, only fewer levels fit at low SF.
+#define MC_TCXO_DELAY_RADIOLIB_US 5000
 #ifndef MC_TCXO_DELAY_US
-  #define MC_TCXO_DELAY_US 1600
+  #if RX_POWERSAVING_BUILD_DEFAULT
+    #define MC_TCXO_DELAY_US 1600
+  #else
+    #define MC_TCXO_DELAY_US MC_TCXO_DELAY_RADIOLIB_US
+  #endif
 #endif
 
 // Sleep -> RX transition: RadioLib subtracts tcxoDelay + 1000 us from the
@@ -153,8 +171,8 @@ static constexpr float RX_POWERSAVING_HEADER_SYMBOLS = 8.0f;
 // chip needs roughly 200 us of *programmed* sleep, i.e. ~12 register ticks, so
 // this leaves 250 us of margin on top of the transition time.
 //
-// The default assumes the 5000 us TCXO delay RadioLib installs; a wrapper that
-// can read its radio overrides this with the board's real value.
+// The default follows MC_TCXO_DELAY_US; a wrapper that can read its radio
+// overrides this with the board's real value.
 static constexpr uint32_t RX_POWERSAVING_MIN_SLEEP_US =
     RX_POWERSAVING_TRANSITION_US + RX_POWERSAVING_MIN_SLEEP_MARGIN_US;
 

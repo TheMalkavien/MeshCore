@@ -22,8 +22,15 @@ measurements were performed for this port.
   remains completely off between cycles. Existing tracker configuration is
   preserved: use `tracker sleep on` if it previously saved sleep disabled.
 - The LR1110 DC/DC regulator is selected at every successful begin(), including
-  the tracker. Both radio families use MC_TCXO_DELAY_US=1600 by default in the
-  RXPS branches; a board can override this startup margin at build time.
+  the tracker.
+- TCXO startup delay: `MC_TCXO_DELAY_US` defaults to RadioLib's 5000 us, in which
+  case the stock init sequence is left untouched. It is 1600 us (followed by a
+  full recalibration and the image calibration for the real band) only where the
+  variant sets `-D MC_TCXO_DELAY_US=1600` - the five boards it was measured on:
+  Heltec T096, Heltec Tracker V2, Waveshare RP2040-LoRa, ThinkNode M3, T1000-E -
+  or where the build enables RXPS by default (`RXPS_DEFAULT_ENABLED=1`,
+  `MLK_RP2040_LOWPOWER`). Any other board can opt in the same way once its TCXO
+  has been checked; too short a delay shows up as XOSC_START_ERR at boot.
 
 Preamble 16 is deliberately compatible with peers that transmit short preambles,
 which is every stock node at any SF. It is the profile of every form of the

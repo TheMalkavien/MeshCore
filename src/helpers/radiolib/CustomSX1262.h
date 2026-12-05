@@ -22,11 +22,11 @@ class CustomSX1262 : public SX1262 {
     CustomSX1262(Module *mod) : SX1262(mod) { }
 
     // RadioLib's begin() installs its own 5000 us TCXO startup delay and
-    // setTCXO() does not recalibrate, so MeshCore's value has to be written
-    // afterwards and the RC calibrations redone against the new clock-gating
-    // window. Overriding begin() puts that in one place: every variant reaches
-    // the radio through this class, whether it calls std_init() or begin()
-    // directly, so no target.cpp or variant .ini has to know about it.
+    // setTCXO() does not recalibrate, so a board that sets a different
+    // MC_TCXO_DELAY_US has to have it written afterwards and the RC calibrations
+    // redone against the new clock-gating window. Overriding begin() puts that
+    // in one place: every variant reaches the radio through this class, whether
+    // it calls std_init() or begin() directly, so no target.cpp has to know.
     int16_t begin(float freq = 434.0, float bw = 125.0, uint8_t sf = 9, uint8_t cr = 7,
                   uint8_t syncWord = RADIOLIB_SX126X_SYNC_WORD_PRIVATE, int8_t power = 10,
                   uint16_t preambleLength = 8, float tcxoVoltage = 1.6,
@@ -40,8 +40,12 @@ class CustomSX1262 : public SX1262 {
     // Read tcxoVoltage back from the chip object rather than from the argument:
     // begin() zeroes it when it falls back to an XTAL, and re-asserting a TCXO
     // supply on DIO3 for a board that has none would be worse than a long delay.
+    // Nothing at all is done when the delay begin() installed is already the one
+    // wanted, which is the case for every board that does not override RadioLib's
+    // default: those keep the stock init sequence untouched.
     int16_t applyMeshCoreTcxoDelay() {
       if (tcxoVoltage <= 0.0f) return RADIOLIB_ERR_NONE;
+      if (tcxoDelay == (uint32_t)MC_TCXO_DELAY_US) return RADIOLIB_ERR_NONE;
       int16_t err = setTCXO(tcxoVoltage, MC_TCXO_DELAY_US);
       if (err != RADIOLIB_ERR_NONE) return err;
       err = calibrate(RADIOLIB_SX126X_CALIBRATE_ALL);

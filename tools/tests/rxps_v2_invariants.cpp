@@ -39,7 +39,8 @@ int main() {
   assert(!calcRxPowerSavingLevel(6, 8, std::numeric_limits<float>::infinity(), 16, &rx, &sleep));
   assert(!calcRxPowerSavingLevel(6, 8, 0.001f, 16, &rx, &sleep));
   assert(!calcRxPowerSavingLevel(6, 8, 62.5f, 16, &rx, &sleep, -1));
-  assert(calcRxPowerSavingLevel(6, 8, 62.5f, 16, &rx, &sleep));
+  // Pinned geometry for a 1600 us TCXO delay; explicit, since the default transition follows MC_TCXO_DELAY_US.
+  assert(calcRxPowerSavingLevel(6, 8, 62.5f, 16, &rx, &sleep, 6.f, 2600));
   assert(rx == 49329 && sleep == 23757);
   RxPowerSavingArmRetryState retry;
   assert(retry.canAttempt());
