@@ -1937,5 +1937,8 @@ bool MyMesh::hasPendingWork() const {
 #if defined(WITH_BRIDGE)
   if (bridge.isRunning()) return true;  // bridge needs WiFi radio, can't sleep
 #endif
+  // a ping session is paced (PING_INTERVAL_MILLIS) and timed out (PING_TIMEOUT_MILLIS)
+  // from loop(): sleeping in between would stretch both
+  if (pending_ping.session_active) return true;
   return _mgr->getOutboundTotal() > 0;
 }
