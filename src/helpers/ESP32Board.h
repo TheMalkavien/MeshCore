@@ -18,6 +18,30 @@
 #include <helpers/KeyValueStore.h>
 #ifdef MESH_LORA_OTA
 #include <helpers/ESP32OTA.h>
+#include <helpers/ESP32OTARollback.h>
+
+// The board's OTA controller: ESP32OTAController plus what ties it to the
+// deferred validation of a new image (see ESP32OTARollback.h). Done through the
+// backend hooks so that neither the protocol nor the flash backend know about it.
+class ESP32BoardOTAController : public ESP32OTAController {
+protected:
+  // 'ota status' outside a session also tells whether the running image is
+  // still waiting for its proof of life, or was rolled back. The reply keeps
+  // starting with 'OTA idle', which is what tools match on.
+  void backendIdleStatus(char reply[]) override {
+    ESP32OTAController::backendIdleStatus(reply);
+    ESP32OTARollback::appendStatus(reply, 80);
+  }
+  // 'ota confirm': keep a new image that cannot get its proof by itself, e.g. a
+  // node updated on the bench with no mesh traffic in range.
+  bool backendCommand(const char* sub, char reply[]) override {
+    if (strcmp(sub, "confirm") == 0) {
+      strcpy(reply, ESP32OTARollback::confirm() ? "OK - image confirmed" : "OK - nothing to confirm");
+      return true;
+    }
+    return ESP32OTAController::backendCommand(sub, reply);
+  }
+};
 #endif
 
 class ESP32Board : public mesh::MainBoard {
@@ -25,7 +49,7 @@ protected:
   uint8_t startup_reason;
   bool inhibit_sleep = false;
 #ifdef MESH_LORA_OTA
-  ESP32OTAController ota;
+  ESP32BoardOTAController ota;
 #endif
   static inline portMUX_TYPE sleepMux = portMUX_INITIALIZER_UNLOCKED;
 
@@ -169,6 +193,11 @@ public:
   }
 
   void reboot() override {
+  #ifdef MESH_LORA_OTA
+    // Resetting an unconfirmed image rolls it back: commit a proof of life that
+    // has already arrived (a 'reboot' sent over the mesh is one) before going down.
+    ESP32OTARollback::beforeReset();
+  #endif
     esp_restart();
   }
 
@@ -185,7 +214,7 @@ public:
   // session whose client went away is dropped here, which gives back the staging
   // buffer and the gzip inflater (~60 KiB) without waiting for the next OTA
   // command. A variant that overrides loop() itself has to call tickOTA() too.
-  void tickOTA() { ota.tick(); }
+  void tickOTA() { ota.tick(); ESP32OTARollback::loop(); }
   void loop() override { tickOTA(); }
 #endif
 

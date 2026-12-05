@@ -63,6 +63,17 @@ void ESP32Board::powerOff() {
 }
 
 void ESP32Board::enterDeepSleep(uint32_t secs) {
+#ifdef MESH_LORA_OTA
+  // Waking from deep sleep is a reset, and a reset is how an unconfirmed image
+  // gets rolled back (or, on the bootloader's deep-sleep fast path, how its
+  // countdown would restart for ever). So a timed deep sleep is refused until
+  // the image is resolved; the caller simply comes back later, as it does when
+  // light sleep is inhibited.
+  if (!ESP32OTARollback::beforeDeepSleep(secs)) {
+    delay(1);
+    return;
+  }
+#endif
   // Power off the display if any
 #ifdef DISPLAY_CLASS
   display.turnOff();
