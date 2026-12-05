@@ -73,6 +73,13 @@ TX/CAD/configuration, and briefly enables continuous RX for floor calibration.
 Received RSSI/SNR are cached before re-arming. LR1110 uses its own 32.768 kHz
 register conversion and restores its normal LF clock when stopping RXPS.
 
+Known limit, inherent to duty-cycled reception: listen-before-talk is weaker
+while RXPS is armed, because during the chip's sleep phase the radio is not
+probed (`isReceivingPacket()` and the int.thresh RSSI check both report a free
+channel), so the node can start transmitting over a preamble that began while it
+slept. Only the hardware CAD (`cad`), which leaves the duty cycle to scan, still
+sees it.
+
 ## Validation
 
 Builds must cover RAK_WisMesh_Tag_companion_radio_ble,
