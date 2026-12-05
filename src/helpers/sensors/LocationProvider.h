@@ -106,6 +106,8 @@ public:
     virtual void reset() = 0;
     virtual void begin() = 0;
     virtual void stop() = 0;
+    // Called right before the MCU powers off into deep sleep; stop() unless overridden.
+    virtual void prepareForDeepSleep() { stop(); }
     virtual void loop() = 0;
     virtual bool isActive() = 0;
 
