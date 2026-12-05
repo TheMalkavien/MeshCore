@@ -8,6 +8,35 @@
 #include <freertos/FreeRTOS.h>
 #include <freertos/queue.h>
 
+// Low-power options, all opt-in from the build flags; without them the interface
+// behaves as before (stack default TX power, advertising and connection parameters).
+//   BLE_TX_POWER                      esp_power_level_t for advertising and connections
+//   BLE_ADV_INTERVAL_MIN/MAX          advertising interval, units of 0.625 ms
+//   BLE_ADV_FAST_INTERVAL_MIN/MAX +   adaptive advertising: the fast interval for
+//   BLE_ADV_FAST_DURATION_MS          that long after enable/disconnect, then the one above
+//   BLE_CONN_INTERVAL_MIN/MAX         connection interval asked of the central once it is
+//   (BLE_CONN_LATENCY, _TIMEOUT)      authenticated, units of 1.25 ms (timeout: 10 ms)
+//   BLE_WRITE_MIN_INTERVAL            ms between two notifications (default 60)
+//   BLE_FRAME_QUEUE_SIZE              frames buffered each way (default 4)
+#if defined(BLE_ADV_FAST_INTERVAL_MIN) && defined(BLE_ADV_FAST_INTERVAL_MAX) && defined(BLE_ADV_FAST_DURATION_MS)
+  #if !defined(BLE_ADV_INTERVAL_MIN) || !defined(BLE_ADV_INTERVAL_MAX)
+    #error "adaptive BLE advertising also needs BLE_ADV_INTERVAL_MIN/MAX (the slow interval)"
+  #endif
+  #define BLE_ADAPTIVE_ADVERTISING 1
+#endif
+#if defined(BLE_CONN_INTERVAL_MIN) && defined(BLE_CONN_INTERVAL_MAX)
+  #define BLE_REQUEST_CONN_PARAMS 1
+  #ifndef BLE_CONN_LATENCY
+    #define BLE_CONN_LATENCY 0
+  #endif
+  #ifndef BLE_CONN_TIMEOUT
+    #define BLE_CONN_TIMEOUT 600   // 6s
+  #endif
+#endif
+#ifndef BLE_FRAME_QUEUE_SIZE
+  #define BLE_FRAME_QUEUE_SIZE 4
+#endif
+
 class SerialBLEInterface : public BaseSerialInterface, BLESecurityCallbacks, BLEServerCallbacks, BLECharacteristicCallbacks {
   BLEServer *pServer;
   BLEService *pService;
@@ -19,13 +48,21 @@ class SerialBLEInterface : public BaseSerialInterface, BLESecurityCallbacks, BLE
   uint32_t _pin_code;
   unsigned long _last_write;
   unsigned long adv_restart_time;
+#if defined(BLE_ADAPTIVE_ADVERTISING)
+  unsigned long adv_fast_until = 0;   // millis() deadline of the fast advertising window; 0 = slow
+  void startAdvertising(bool fast);
+#endif
+#if defined(BLE_REQUEST_CONN_PARAMS)
+  bool _conn_params_pending = false;
+  esp_bd_addr_t _pending_bda = {};
+#endif
 
   struct Frame {
     uint8_t len;
     uint8_t buf[MAX_FRAME_SIZE];
   };
 
-  #define FRAME_QUEUE_SIZE  4
+  #define FRAME_QUEUE_SIZE  BLE_FRAME_QUEUE_SIZE
   StaticQueue_t recv_queue_state;
   uint8_t recv_queue_storage[FRAME_QUEUE_SIZE * sizeof(Frame)];
   QueueHandle_t recv_queue;
