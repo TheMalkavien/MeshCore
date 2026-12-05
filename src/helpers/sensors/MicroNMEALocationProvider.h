@@ -228,6 +228,16 @@ public:
         return _driver->isActive();
     }
 
+    // Same as stop(), but lets the driver tell a power-off from a pause.
+    void prepareForDeepSleep() override {
+        _stop_calls++;
+        _onceDeadline = 0;
+        _acquiringPeriodically = false;
+        _driver->prepareForDeepSleep();
+        nmea.clear();
+        time_valid = 0;
+    }
+
     bool hasHardwareEnableState() const override {
         return _driver->hasHardwareEnableState();
     }

@@ -2,6 +2,18 @@
 #include <Mesh.h>
 #include "MyMesh.h"
 
+#if defined(EVENT_DRIVEN_LOOP) && defined(ESP32) && defined(ESP_PLATFORM)
+  #include <helpers/esp32/ESP32EventLoop.h>
+  // Longest the loop blocks while idle. A real event (LoRa DIO1, BLE RX, button)
+  // resumes it at once; with PM + tickless idle the SoC light-sleeps meanwhile.
+  #ifndef EVENT_LOOP_CONNECTED_MAX_MS
+    #define EVENT_LOOP_CONNECTED_MAX_MS 30   // app connected: stay snappy
+  #endif
+  #ifndef EVENT_LOOP_IDLE_MAX_MS
+    #define EVENT_LOOP_IDLE_MAX_MS 500       // not connected
+  #endif
+#endif
+
 #if defined(ENABLE_WIFI_INTERFACE) && defined(ENABLE_ESP_MDNS)
 #define HAS_ESP_MDNS
 #include <ESPmDNS.h>
@@ -137,7 +149,12 @@ static void loopDuringDisplayRefresh();
 #endif
 
 void setup() {
+#if defined(EVENT_DRIVEN_LOOP) && defined(ESP32) && defined(ESP_PLATFORM)
+  esp32_event_loop::disableUSBSerialJTAG();
+#endif
+#ifndef DISABLE_SERIAL_CONSOLE
   Serial.begin(115200);
+#endif
   board.begin();
 
 #ifdef HAS_EXTERNAL_WATCHDOG
@@ -329,6 +346,10 @@ void setup() {
 #endif
 #endif
 
+#if defined(EVENT_DRIVEN_LOOP) && defined(ESP32) && defined(ESP_PLATFORM)
+  esp32_event_loop::begin();   // setup() runs in the task that loop() blocks in
+#endif
+
   board.onBootComplete();
 }
 
@@ -398,5 +419,23 @@ void loop() {
       last_wifi_reconnect_attempt = millis();
     }
   }
+#endif
+
+#if defined(EVENT_DRIVEN_LOOP) && defined(ESP32) && defined(ESP_PLATFORM)
+  // Block until the next dispatcher deadline, capped so the serial interface,
+  // the UI and the lazy contact writes are still polled. No fixed delay is
+  // added to builds without the event loop: their loop() free-runs as before.
+  uint32_t wait_ms = the_mesh.getIdleWaitMillis();
+  const uint32_t cap_ms = interface_manager.isConnected() ? EVENT_LOOP_CONNECTED_MAX_MS : EVENT_LOOP_IDLE_MAX_MS;
+  if (wait_ms > cap_ms) wait_ms = cap_ms;
+  if (interface_manager.isWriteBusy()) wait_ms = 0;   // frames queued for the app: keep draining
+  #if ENV_INCLUDE_GPS == 1
+  {
+    // NMEA only flows while the receiver is awake: drain its UART promptly
+    LocationProvider* loc = sensors.getLocationProvider();
+    if (loc != NULL && loc->isActive()) wait_ms = 0;
+  }
+  #endif
+  esp32_event_loop::waitForEvent(wait_ms);   // 0 = shortest wait (LOOP_BUSY_DELAY_MS)
 #endif
 }
