@@ -224,6 +224,18 @@ bool MyMesh::resolvePingTarget(const char* destination, mesh::Identity& target, 
   return true;
 }
 
+// Remembers who is running the CLI command being handled, for its asynchronous replies.
+void MyMesh::captureCliOwner(AsyncCliOwner& owner, bool reply_remote, const char* cli_prefix) {
+  owner.reply_remote = reply_remote;
+  owner.local_out = _local_reply_sink;
+  owner.requester = active_cli_client ? active_cli_client->id : self_id;
+  owner.requester_path_hash_size = active_cli_path_hash_size > 0 ? active_cli_path_hash_size : PATH_HASH_SIZE;
+  // Region of the request, kept by id for the async replies: recv_pkt_region is per-packet state
+  owner.req_has_region = reply_remote && recv_pkt_region != NULL;
+  owner.req_region_id = owner.req_has_region ? recv_pkt_region->id : 0;
+  StrHelper::strncpy(owner.cli_prefix, cli_prefix ? cli_prefix : "", sizeof(owner.cli_prefix));
+}
+
 bool MyMesh::startPingSession(const mesh::Identity& target, uint16_t count, bool reply_remote,
                               const char* cli_prefix, char* error_reply) {
   if (pending_ping.session_active) {
@@ -232,15 +244,8 @@ bool MyMesh::startPingSession(const mesh::Identity& target, uint16_t count, bool
   }
 
   pending_ping.session_active = true;
-  pending_ping.reply_remote = reply_remote;
-  pending_ping.local_out = _local_reply_sink;
+  captureCliOwner(pending_ping.owner, reply_remote, cli_prefix);
   pending_ping.target = target;
-  pending_ping.requester = active_cli_client ? active_cli_client->id : self_id;
-  pending_ping.requester_path_hash_size = active_cli_path_hash_size > 0 ? active_cli_path_hash_size : PATH_HASH_SIZE;
-  // Region of the request, kept by id for the async replies: recv_pkt_region is per-packet state
-  pending_ping.req_has_region = reply_remote && recv_pkt_region != NULL;
-  pending_ping.req_region_id = pending_ping.req_has_region ? recv_pkt_region->id : 0;
-  StrHelper::strncpy(pending_ping.cli_prefix, cli_prefix ? cli_prefix : "", sizeof(pending_ping.cli_prefix));
   pending_ping.count = count;
   pending_ping.seq = 0;
   pending_ping.recv = 0;
@@ -377,51 +382,55 @@ void MyMesh::writeLocalReply(void (*sink)(const char* reply), const char* line) 
   }
 }
 
-// Reports a per-ping line or the summary to whoever started the session: the local
-// console, or the remote requester (one CLI-data datagram).
-void MyMesh::sendPingLine(bool summary) {
+// Sends one line of an asynchronous CLI session (ping, trace) to whoever started it: the
+// local console, or the remote requester (one CLI-data datagram, scoped like the request).
+// Returns 1 when written/queued, 0 when the packet pool is momentarily empty, and -1 when
+// the remote requester is no longer known.
+int MyMesh::sendAsyncCliLine(const AsyncCliOwner& owner, const char* text) {
   ClientInfo* client = NULL;
-  if (pending_ping.reply_remote) {
-    client = acl.getClient(pending_ping.requester.pub_key, PUB_KEY_SIZE);
-    if (client == NULL) {
-      endPingSession();
-      return;
-    }
+  if (owner.reply_remote) {
+    client = acl.getClient(owner.requester.pub_key, PUB_KEY_SIZE);
+    if (client == NULL) return -1;
   }
 
   uint8_t temp[5 + CommonCLI::MAX_CMD_PREFIX_LEN + 161];
   char* reply = (char*)&temp[5];
-  reply[0] = 0;
-  if (pending_ping.cli_prefix[0]) {
-    strcpy(reply, pending_ping.cli_prefix);
-    reply += strlen(reply);
-  }
-  if (summary) {
-    formatPingSummary(reply);
-  } else {
-    formatPingLine(reply);
+  StrHelper::strncpy(reply, owner.cli_prefix, CommonCLI::MAX_CMD_PREFIX_LEN + 1);
+  StrHelper::strncpy(reply + strlen(reply), text, 161);
+
+  if (!owner.reply_remote) {
+    writeLocalReply(owner.local_out, reply);
+    return 1;
   }
 
-  if (!pending_ping.reply_remote) {
-    writeLocalReply(pending_ping.local_out, (char*)&temp[5]);
-    return;
-  }
-
-  int text_len = strlen((char*)&temp[5]);
+  int text_len = strlen(reply);
   uint32_t timestamp = getRTCClock()->getCurrentTimeUnique();
   memcpy(temp, &timestamp, 4);
   temp[4] = (TXT_TYPE_CLI_DATA << 2);
 
   auto pkt = createDatagram(PAYLOAD_TYPE_TXT_MSG, client->id, client->shared_secret, temp, 5 + text_len);
-  if (pkt) {
-    if (client->out_path_len == OUT_PATH_UNKNOWN) {
-      // scope it like the request, as an immediate CLI reply would have been (a Region
-      // removed since then falls back to the default scope)
-      const RegionEntry* req_region = pending_ping.req_has_region ? region_map.findById(pending_ping.req_region_id) : NULL;
-      sendFloodReplyFor(req_region, pkt, CLI_REPLY_DELAY_MILLIS, pending_ping.requester_path_hash_size);
-    } else {
-      sendDirect(pkt, client->out_path, client->out_path_len, CLI_REPLY_DELAY_MILLIS);
-    }
+  if (pkt == NULL) return 0;
+  if (client->out_path_len == OUT_PATH_UNKNOWN) {
+    // scope it like the request, as an immediate CLI reply would have been (a Region
+    // removed since then falls back to the default scope)
+    const RegionEntry* req_region = owner.req_has_region ? region_map.findById(owner.req_region_id) : NULL;
+    sendFloodReplyFor(req_region, pkt, CLI_REPLY_DELAY_MILLIS, owner.requester_path_hash_size);
+  } else {
+    sendDirect(pkt, client->out_path, client->out_path_len, CLI_REPLY_DELAY_MILLIS);
+  }
+  return 1;
+}
+
+// Reports a per-ping line or the summary to whoever started the session.
+void MyMesh::sendPingLine(bool summary) {
+  char text[161];
+  if (summary) {
+    formatPingSummary(text);
+  } else {
+    formatPingLine(text);
+  }
+  if (sendAsyncCliLine(pending_ping.owner, text) < 0) {
+    endPingSession();   // requester is gone
   }
 }
 
@@ -436,7 +445,7 @@ void MyMesh::completePingAndAdvance() {
     pending_ping.next_pending = true;
   } else {
     // a single local ping keeps its legacy one-line reply
-    if (pending_ping.reply_remote || pending_ping.count > 1) sendPingLine(true);  // global summary
+    if (pending_ping.owner.reply_remote || pending_ping.count > 1) sendPingLine(true);  // global summary
     endPingSession();
   }
 }
@@ -447,16 +456,16 @@ void MyMesh::stopPingSession() {
     pending_ping.active = false;
     pending_ping.seq--;
   }
-  if (pending_ping.reply_remote || pending_ping.count > 1) sendPingLine(true);
+  if (pending_ping.owner.reply_remote || pending_ping.count > 1) sendPingLine(true);
   endPingSession();
 }
 
 void MyMesh::endPingSession() {
   pending_ping.session_active = false;
   pending_ping.active = false;
-  pending_ping.reply_remote = false;
+  pending_ping.owner.reply_remote = false;
   pending_ping.next_pending = false;
-  pending_ping.cli_prefix[0] = 0;
+  pending_ping.owner.cli_prefix[0] = 0;
 }
 
 void MyMesh::loadOtherPrefs() {

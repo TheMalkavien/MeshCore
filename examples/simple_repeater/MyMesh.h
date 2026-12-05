@@ -67,17 +67,22 @@ struct NeighbourInfo {
   int8_t snr; // multiplied by 4, user should divide to get float value
 };
 
-struct PendingPing {
-  // --- multi-ping session state (a run of 1..count pings) ---
-  bool session_active;       // a ping session is in progress
+// Who started an asynchronous CLI session (ping, trace), ie. where its later lines go.
+struct AsyncCliOwner {
   bool reply_remote;         // results go to a remote admin client vs the local console (both async)
   void (*local_out)(const char* reply);  // local console the session was started from (NULL = Serial)
-  mesh::Identity target;
   mesh::Identity requester;
   uint8_t requester_path_hash_size;
   bool req_has_region;       // the remote request matched a Region (flood); false = direct/unknown scope
   uint16_t req_region_id;    // that Region's id (0 = wildcard), to scope flood replies like the request
   char cli_prefix[CommonCLI::MAX_CMD_PREFIX_LEN + 1];  // reflected back on async replies
+};
+
+struct PendingPing {
+  // --- multi-ping session state (a run of 1..count pings) ---
+  bool session_active;       // a ping session is in progress
+  AsyncCliOwner owner;
+  mesh::Identity target;
   uint16_t count;            // total pings requested
   uint16_t seq;              // current ping number (1-based) = pings sent so far
   uint16_t recv;             // successful responses so far
@@ -188,6 +193,8 @@ class MyMesh : public mesh::Mesh, public CommonCLICallbacks {
 
   void putNeighbour(const mesh::Identity& id, uint32_t timestamp, float snr);
   bool resolvePingTarget(const char* destination, mesh::Identity& target, char* error_reply);
+  void captureCliOwner(AsyncCliOwner& owner, bool reply_remote, const char* cli_prefix);
+  int sendAsyncCliLine(const AsyncCliOwner& owner, const char* text);
   bool startPingSession(const mesh::Identity& target, uint16_t count, bool reply_remote, const char* cli_prefix, char* error_reply);
   bool firePing(char* error_reply);
   void accumulatePingStats();
