@@ -226,6 +226,17 @@ public:
   void begin();
   void loop();
 
+#if defined(EVENT_DRIVEN_LOOP)
+  /**
+   * rief  Milliseconds an event-driven loop may block before the dispatcher (or the
+   *         subclass, see nextAppWake()) has timed work to do. 0 = work is already due.
+   *
+   * Capped at 2 seconds. A radio IRQ is not a deadline: the caller must be woken by DIO1
+   * on its own. While a transmit is in flight this is the time left until it expires.
+   */
+  uint32_t getIdleWaitMillis() const;
+#endif
+
   Packet* obtainNewPacket();
   void releasePacket(Packet* packet);
   void sendPacket(Packet* packet, uint8_t priority, uint32_t delay_millis=0);
