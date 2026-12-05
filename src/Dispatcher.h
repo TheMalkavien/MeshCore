@@ -228,7 +228,7 @@ public:
 
 #if defined(EVENT_DRIVEN_LOOP)
   /**
-   * rief  Milliseconds an event-driven loop may block before the dispatcher (or the
+   * \brief  Milliseconds an event-driven loop may block before the dispatcher (or the
    *         subclass, see nextAppWake()) has timed work to do. 0 = work is already due.
    *
    * Capped at 2 seconds. A radio IRQ is not a deadline: the caller must be woken by DIO1

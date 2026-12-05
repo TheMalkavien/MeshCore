@@ -3,13 +3,6 @@
 
 #include "MyMesh.h"
 
-#if defined(EVENT_DRIVEN_LOOP) && defined(ESP32) && defined(ESP_PLATFORM)
-  #include <helpers/esp32/ESP32EventLoop.h>
-  #ifndef EVENT_LOOP_IDLE_MAX_MS
-    #define EVENT_LOOP_IDLE_MAX_MS 500   // cap for UI/sensor housekeeping; LoRa DIO1 and the button wake the loop at once
-  #endif
-#endif
-
 #ifdef ETHERNET_ENABLED
   #define ETHERNET_CLI_BANNER "MeshCore Repeater CLI"
   #include <helpers/nrf52/EthernetCLI.h>
@@ -38,14 +31,8 @@ static unsigned long userBtnDownAt = 0;
 #endif
 
 void setup() {
-#if defined(EVENT_DRIVEN_LOOP) && defined(ESP32) && defined(ESP_PLATFORM)
-  esp32_event_loop::disableUSBSerialJTAG();
-#endif
-
-#ifndef DISABLE_SERIAL_CONSOLE
   Serial.begin(115200);
   delay(1000);
-#endif
 
   board.begin();
 
@@ -102,10 +89,8 @@ void setup() {
     store.save("_main", the_mesh.self_id);
   }
 
-#ifndef DISABLE_SERIAL_CONSOLE
   Serial.print("Repeater ID: ");
   mesh::Utils::printHex(Serial, the_mesh.self_id.pub_key, PUB_KEY_SIZE); Serial.println();
-#endif
 
   command[0] = 0;
 #ifdef ETHERNET_ENABLED
@@ -129,15 +114,10 @@ void setup() {
   the_mesh.sendSelfAdvertisement(16000, false);
 #endif
 
-#if defined(EVENT_DRIVEN_LOOP) && defined(ESP32) && defined(ESP_PLATFORM)
-  esp32_event_loop::begin();
-#endif
-
   board.onBootComplete();
 }
 
 void loop() {
-#ifndef DISABLE_SERIAL_CONSOLE
   // Handle Serial CLI
   int len = strlen(command);
   // `command` must stay NUL-terminated within its bounds. If it ever isn't,
@@ -179,7 +159,6 @@ void loop() {
 
     command[0] = 0;  // reset command buffer
   }
-#endif  // DISABLE_SERIAL_CONSOLE
 
   board.loop();   // let the board feed its watchdog, run periodic housekeeping
 
@@ -221,17 +200,6 @@ void loop() {
 #ifdef HAS_EXTERNAL_WATCHDOG
   external_watchdog.loop();
 #endif
-
-#if defined(EVENT_DRIVEN_LOOP) && defined(ESP32) && defined(ESP_PLATFORM)
-  // The dispatcher knows every packet/app deadline: block until the nearest one,
-  // capped for the UI. The SoC light-sleeps meanwhile and reception stays
-  // continuous, so this replaces the powersaving_enabled sleep below.
-  uint32_t wait_ms = the_mesh.getIdleWaitMillis();
-  if (wait_ms > EVENT_LOOP_IDLE_MAX_MS) wait_ms = EVENT_LOOP_IDLE_MAX_MS;
-  esp32_event_loop::waitForEvent(wait_ms);
-  return;
-#endif
-
   if (the_mesh.getNodePrefs()->powersaving_enabled && !the_mesh.hasPendingWork()) {
 #if defined(NRF52_PLATFORM)
     board.sleep(0); // nrf ignores seconds param, sleeps whenever possible
