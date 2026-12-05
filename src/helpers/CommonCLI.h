@@ -18,6 +18,13 @@
 // caller is expected to provide.
 #define CLI_REPLY_SIZE        160
 
+// Longest 'tempradio' duration, in minutes; larger requests are clamped to it.
+// 24 h is far above what any client asks for (20 by default, a few hours at
+// most) and keeps the millisecond deadline well inside 31 bits.
+#ifndef TEMP_RADIO_MAX_TIMEOUT_MINS
+  #define TEMP_RADIO_MAX_TIMEOUT_MINS  1440
+#endif
+
 #define ADVERT_LOC_NONE       0
 #define ADVERT_LOC_SHARE      1
 #define ADVERT_LOC_PREFS      2
@@ -313,6 +320,11 @@ public:
   virtual void saveIdentity(const mesh::LocalIdentity& new_id) = 0;
   virtual void clearStats() = 0;
   virtual void applyTempRadioParams(float freq, float bw, uint8_t sf, uint8_t cr, int timeout_mins) = 0;
+  // Called right after applyTempRadioParams(): true when the preset was asked
+  // for a firmware update ('tempradio ...,ota'), so it may be dropped early.
+  virtual void setTempRadioForOta(bool for_ota) {
+    // no op by default
+  }
 
   virtual void startRegionsLoad() {
     // no op by default
