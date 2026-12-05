@@ -50,7 +50,8 @@ enum {
   OTA_INFLATE_ERR_LENGTHS   = -5,   // invalid code length set
   OTA_INFLATE_ERR_DISTANCE  = -6,   // back-reference before start of output
   OTA_INFLATE_ERR_SINK      = -7,   // sink refused a byte (output full / flash error)
-  OTA_INFLATE_ERR_GZIP      = -8    // bad gzip header
+  OTA_INFLATE_ERR_GZIP      = -8,   // bad gzip header
+  OTA_INFLATE_ERR_TRAILER   = -9    // deflate data does not end where the gzip trailer starts
 };
 
 #define OTA_INFLATE_MAXBITS   15
@@ -87,6 +88,9 @@ typedef struct {
 
 // Inflate a complete gzip stream. On success *out_len holds the number of
 // bytes emitted and the gzip footer's ISIZE field is returned in *isize.
+// The deflate data has to end exactly 8 bytes before the end of the input
+// (CRC32 + ISIZE): a stream that decodes but stops short, or runs into its own
+// trailer, is not the stream the client compressed.
 // Returns OTA_INFLATE_OK or a negative error code.
 OTA_INFLATE_RAMFUNC
 int ota_inflate_gzip(const uint8_t *in, uint32_t inlen, ota_inflate_sink *sink,
@@ -95,6 +99,15 @@ int ota_inflate_gzip(const uint8_t *in, uint32_t inlen, ota_inflate_sink *sink,
 // Read the decompressed size from a gzip footer without decompressing.
 // Returns 0 on success. Safe to call from flash-resident code.
 int ota_inflate_gzip_isize(const uint8_t *in, uint32_t inlen, uint32_t *isize);
+
+// CRC-32 as used by gzip (reflected, polynomial 0xEDB88320), zlib calling
+// convention: start with crc = 0 and feed the previous result back in to
+// continue. Bit by bit, with no lookup table, because it also runs from RAM
+// between the last page write and the write that makes the new app valid -
+// a 1KB table would have to live in RAM for that, and at ~0.5 s for a full
+// image the slow version is not worth one.
+OTA_INFLATE_RAMFUNC
+uint32_t ota_crc32_update(uint32_t crc, const uint8_t *data, uint32_t len);
 
 #ifdef __cplusplus
 }

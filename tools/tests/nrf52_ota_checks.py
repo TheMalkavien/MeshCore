@@ -21,6 +21,7 @@ With no argument it looks for the RAK builds under .pio/build.
 import gzip
 import re
 import sys
+import zlib
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -387,13 +388,75 @@ class Inflater:
         self.incnt = p
 
 
+def crc32_update(crc, data):
+    """ota_crc32_update(): bit by bit, no table, zlib calling convention."""
+    crc = ~crc & 0xFFFFFFFF
+    for b in data:
+        crc ^= b
+        for _ in range(8):
+            crc = (crc >> 1) ^ (0xEDB88320 & ((0 - (crc & 1)) & 0xFFFFFFFF))
+    return ~crc & 0xFFFFFFFF
+
+
 def inflate_gzip(data, limit):
     sink = PageSink(limit)
     inf = Inflater(data, sink)
     inf.gzip_header()
     inf.blocks()
+    # As in ota_inflate_gzip(): the deflate data must stop exactly where the
+    # 8-byte trailer (CRC32 + ISIZE) starts.
+    if inf.incnt + 8 != len(data):
+        raise InflateError("deflate data does not end at the gzip trailer")
     isize = int.from_bytes(data[-4:], "little")
-    return sink.finish(), inf.outcnt, isize
+    out = sink.finish()
+    # As in the applier's dry run: the output must match the footer's CRC32.
+    if crc32_update(0, out) != int.from_bytes(data[-8:-4], "little"):
+        raise InflateError("CRC32 mismatch")
+    return out, inf.outcnt, isize
+
+
+def check_crc_and_trailer():
+    text = re.sub(r"//.*", "", C_SRC.read_text())
+    m = re.search(r"uint32_t ota_crc32_update\(.*?\)\s*\{(.*?)\n\}", text, re.S)
+    assert m, "ota_crc32_update() not found in %s" % C_SRC.name
+    body = m.group(1)
+    # The transliteration above is only worth something if the C still is the
+    # same algorithm: reflected polynomial, inverted in and out, 8 shifts.
+    assert "0xEDB88320" in body, "ota_crc32_update() does not use the gzip polynomial"
+    assert body.count("~crc") == 2, "ota_crc32_update() must invert the CRC in and out"
+    assert re.search(r"k\s*<\s*8", body), "ota_crc32_update() must shift 8 times per byte"
+    assert "[" not in body, "ota_crc32_update() must stay table-free (it runs from RAM)"
+    assert re.search(r"st->incnt\s*\+\s*8\s*!=\s*inlen", text), \
+        "ota_inflate_gzip() no longer checks where the deflate data ends"
+
+    for sample in (b"", b"a", b"123456789", bytes(range(256)) * 9):
+        assert crc32_update(0, sample) == zlib.crc32(sample), "CRC32 differs from zlib"
+    assert crc32_update(0, b"123456789") == 0xCBF43926, "CRC32 check value is wrong"
+    half = crc32_update(0, b"1234")
+    assert crc32_update(half, b"56789") == 0xCBF43926, "CRC32 does not chain"
+
+    raw = b"MeshCore OTA " * 700
+    good = gzip.compress(raw, 9)
+    assert inflate_gzip(good, len(raw))[0] == raw
+
+    def rejected(data):
+        try:
+            inflate_gzip(data, len(raw))
+        except InflateError:
+            return True
+        return False
+
+    assert rejected(good + bytes(1)), "trailing byte after the gzip trailer accepted"
+    assert rejected(good[:-1]), "truncated gzip trailer accepted"
+    bad_crc = bytearray(good)
+    bad_crc[-8] ^= 0x01
+    assert rejected(bytes(bad_crc)), "wrong footer CRC32 accepted"
+    # A stored block lets a payload byte be flipped without upsetting the
+    # decoder or the length: only the CRC can tell.
+    stored = bytearray(gzip.compress(raw, 0))
+    stored[len(stored) // 2] ^= 0x20
+    assert rejected(bytes(stored)), "corrupted payload with the right length accepted"
+    print("crc32/trailer: matches zlib, bad trailer / bad CRC / flipped payload rejected")
 
 
 # --------------------------------------------------------------------------
@@ -427,6 +490,11 @@ def hex_to_bin(path):
 def read_layout():
     """Read the flash bounds from the linker script, not from a copy of them."""
     text = (ROOT / "boards" / "nrf52840_s140_v6_lora_ota.ld").read_text()
+    # The linker enforces these at build time; checked here too so a layout
+    # edit is caught without a build.
+    for needle in ("__ota_stage_end <= __ota_record_page",
+                   "__ota_record_page + 0x1000 <= __ota_userdata_start"):
+        assert ("ASSERT(%s" % needle) in text, "linker script lost ASSERT(%s ...)" % needle
     values = {}
     for name in ("__ota_stage_start", "__ota_stage_end", "__ota_record_page"):
         m = re.search(r"%s\s*=\s*(0x[0-9a-fA-F]+)" % name, text)
@@ -439,6 +507,12 @@ def read_layout():
     app_size = int(m.group(2), 16) - int(m.group(3), 16)
     assert int(m.group(3), 16) == origin, "FLASH LENGTH is not relative to ORIGIN"
     stage_size = values["__ota_stage_end"] - values["__ota_stage_start"]
+    m = re.search(r"__ota_userdata_start\s*=\s*(0x[0-9a-fA-F]+)", text)
+    assert m, "__ota_userdata_start missing from the linker script"
+    assert values["__ota_stage_end"] <= values["__ota_record_page"], \
+        "the staging area runs into the record page"
+    assert values["__ota_record_page"] + PAGE <= int(m.group(1), 16), \
+        "the record page runs into the InternalFS region"
     assert values["__ota_stage_start"] == origin + app_size, \
         "the staging area does not start where the app region ends"
     return origin, app_size, stage_size
@@ -493,6 +567,7 @@ def check_edge_cases(limit):
 def main():
     check_tables()
     check_md5_constants()
+    check_crc_and_trailer()
 
     base, app_size, stage_size = read_layout()
     print("layout: app 0x%X + %d bytes, staging %d bytes" % (base, app_size, stage_size))

@@ -14,11 +14,20 @@
 // into it - this call does not return in that case.
 //
 // It returns normally (and the node keeps running its current firmware) when
-// there is nothing to apply, or when the staged image failed verification.
-void nrf52OtaApplyPending();
+// there is nothing to apply, when the staged image failed verification (the
+// record is then cleared), when the app region already holds the staged image
+// (record cleared too), or when the power gate said no (record left armed).
+//
+// The power gate is how the board vetoes an apply it could not finish: it is
+// only called when an image is actually waiting, returns true to go ahead, or
+// false with a short reason in 'cause' to postpone. Without a gate the image
+// is always applied.
+typedef bool (*NRF52OtaPowerGate)(void *ctx, char cause[], size_t cause_len);
+void nrf52OtaApplyPending(NRF52OtaPowerGate power_gate = nullptr, void *gate_ctx = nullptr);
 
-// Human-readable outcome of the last applyPending() attempt, for 'ota status'.
-// "" when nothing was staged.
+// Human-readable outcome of the last applyPending() attempt, for 'ota status':
+// "rejected: <why>" or "deferred: <why>". "" when nothing was staged (or when
+// the staged image turned out to be the running firmware already).
 const char *nrf52OtaLastApplyResult();
 
 // Decompress the staged image without writing anything, to prove it decodes
