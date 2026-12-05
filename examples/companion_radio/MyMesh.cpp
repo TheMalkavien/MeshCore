@@ -1444,13 +1444,13 @@ void MyMesh::handleCmdFrame(size_t len) {
       _prefs.freq = (float)freq / 1000.0;
       _prefs.bw = (float)bw / 1000.0;
       _prefs.setRepeatEn(repeat != 0);
-      savePrefs();
 
       radio_driver.setParams(_prefs.freq, _prefs.bw, _prefs.sf, _prefs.cr);
       normalizeRxPowerSavingConfig(&_prefs.rx_ps, _prefs.sf, _prefs.bw,
                               radio_driver.rxPowerSavingCaptureCostSymbols(),
                               radio_driver.rxPowerSavingTransitionUs());
       radio_driver.setRxPowerSaving(_prefs.rx_ps.enabled, _prefs.rx_ps.rx_us, _prefs.rx_ps.sleep_us);
+      savePrefs();   // after the RXPS periods have been refitted to the new SF/BW, so those are what is stored
       MESH_DEBUG_PRINTLN("OK: CMD_SET_RADIO_PARAMS: f=%d, bw=%d, sf=%d, cr=%d", freq, bw, (uint32_t)sf,
                          (uint32_t)cr);
 
