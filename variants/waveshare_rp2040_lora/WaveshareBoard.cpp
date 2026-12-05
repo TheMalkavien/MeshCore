@@ -43,6 +43,10 @@ static bool usb_host_active() {
   return g_usb_attached && tud_ready();
 }
 
+extern "C" bool meshcore_board_usb_supported(void) {
+  return true;
+}
+
 extern "C" bool meshcore_board_usb_on_demand(void) {
   g_usb_keep_on = true;   // sleep() leaves USB and the active profile alone from now on
 #ifdef MLK_RP2040_LOWPOWER
@@ -67,6 +71,7 @@ extern "C" bool meshcore_board_usb_is_connected(void) {
   return g_usb_attached;
 }
 #else
+extern "C" bool meshcore_board_usb_supported(void) { return false; }
 extern "C" bool meshcore_board_usb_on_demand(void) { return false; }
 extern "C" bool meshcore_board_usb_off_demand(void) { return false; }
 extern "C" bool meshcore_board_usb_is_connected(void) { return false; }
