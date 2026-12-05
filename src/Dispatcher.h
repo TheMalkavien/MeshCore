@@ -65,6 +65,13 @@ public:
 
   virtual void triggerNoiseFloorCalibrate(int threshold) { }
 
+  /**
+   * \returns  true while a noise floor calibration batch is still collecting samples, one
+   *           per loop() call. A caller that idles the MCU between loops should keep the
+   *           loop turning until it is done, or the batch starves.
+   */
+  virtual bool isNoiseFloorSampling() const { return false; }
+
   virtual void setCADEnabled(bool enable) { }
 
   virtual void resetAGC() { }
