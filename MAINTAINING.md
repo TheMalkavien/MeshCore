@@ -474,6 +474,12 @@ Two consequences of that choice, neither serious:
 
 `github-pages.yml` is unaffected: it only triggers on push to `main`.
 
+The fork's own Pages site (`https://themalkavien.github.io/MeshCore/`, which
+serves the web OTA tool at `tools/web_ota_otg/`) is published straight from
+`patch_public`. The `.nojekyll` at the root, carried by this branch, makes that a
+plain static publish: without it GitHub wants a Jekyll build, which needs Actions,
+and the site silently stops updating whenever Actions are unavailable.
+
 > GitHub disables scheduled workflows after 60 days without repository activity.
 > If the fork goes quiet the nightly stops silently — re-arm it from the Actions
 > tab with *Run workflow*.
