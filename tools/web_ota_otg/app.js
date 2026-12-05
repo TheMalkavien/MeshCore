@@ -35,7 +35,7 @@ const OTA_END_ATTEMPTS = 3;
 // Date de génération de l'outil, affichée dans l'en-tête pour savoir d'un coup
 // d'œil si la page chargée est la dernière. Tenue à jour par stamp.sh, avec la
 // meta 'ota-tool-build' et le '?v=' de index.html.
-const OTA_TOOL_BUILD = "2026-12-05 20:25";
+const OTA_TOOL_BUILD = "2026-12-05 22:02";
 // ERR_CODE_TABLE_FULL du companion : file TX pleine. Les erreurs d'envoi le
 // portent en suffixe '(code=N)' (voir sendOtaBinaryCmd et consorts) ; le motif
 // ancré évite de prendre code=30..39 pour lui.
