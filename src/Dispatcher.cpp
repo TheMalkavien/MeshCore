@@ -369,11 +369,18 @@ void Dispatcher::checkSend() {
     limit += jitter;
 
     if (busy_for > limit) {
-      _err_flags |= ERR_EVENT_CAD_TIMEOUT;
-
-      MESH_DEBUG_PRINTLN("%s Dispatcher::checkSend(): CAD busy max duration reached! (%d ms, mid_packet=%d)",
-                         getLogDateTime(), (int)busy_for, (int)cad_busy_mid_packet);
-      // channel activity has gone on too long... (Radio might be in a bad state)
+      // The error flag means one thing: the channel was held busy for longer than any packet
+      // can last (Radio might be in a bad state). Giving up on a preamble that never produced
+      // a header is routine on a noisy channel, and raising the same flag for it made the
+      // flag useless for telling the two apart.
+      if (cad_busy_mid_packet) {
+        _err_flags |= ERR_EVENT_CAD_TIMEOUT;
+        MESH_DEBUG_PRINTLN("%s Dispatcher::checkSend(): CAD busy max duration reached! (%d ms)",
+                           getLogDateTime(), (int)busy_for);
+      } else {
+        MESH_DEBUG_PRINTLN("%s Dispatcher::checkSend(): preamble without header, sending anyway (%d ms)",
+                           getLogDateTime(), (int)busy_for);
+      }
       // force the pending transmit below...
     } else {
       // Truncated exponential backoff. Re-probing on a fixed short period for seconds on end
