@@ -18,31 +18,35 @@ protected:
   mesh::MainBoard* _board;
   uint32_t n_recv, n_sent, n_recv_errors;
   int16_t _noise_floor, _threshold;
-  float _last_rssi, _last_snr;
-  bool _last_metrics_valid;
   bool _cad_enabled;
-  uint32_t _floor_batch_start = 0;
-  uint32_t _preamble_millis = 0, _max_packet_millis = 0;
-  bool _mid_packet = false;
   uint16_t _num_floor_samples;
   int32_t _floor_sample_sum;
+  uint32_t _floor_batch_start;
   uint8_t _preamble_sf;
+  uint32_t _preamble_millis, _max_packet_millis;
+  bool _mid_packet;
 
-  bool _rx_ps_enabled;
-  bool _rx_ps_armed;
+  // RSSI/SNR of the last packet read, cached because the chip forgets them once the
+  // duty cycle is re-armed
+  float _last_rssi = 0, _last_snr = 0;
+  bool _last_metrics_valid = false;
+
+  bool _rx_ps_enabled = false;
+  bool _rx_ps_armed = false;
   bool _rx_ps_explicit = false;   // set through setRxPowerSaving(): the build default no longer applies
-  uint32_t _rx_ps_rx_us;
-  uint32_t _rx_ps_sleep_us;
-  uint32_t _rx_ps_eff_rx_us;      // periods the driver actually armed with
-  uint32_t _rx_ps_eff_sleep_us;
-  int16_t _rx_ps_last_error;
-  uint32_t n_rx_ps_arm_failures;
+  uint32_t _rx_ps_rx_us = RX_POWERSAVING_DEFAULT_RX_US;
+  uint32_t _rx_ps_sleep_us = RX_POWERSAVING_DEFAULT_SLEEP_US;
+  uint32_t _rx_ps_eff_rx_us = 0;      // periods the driver actually armed with
+  uint32_t _rx_ps_eff_sleep_us = 0;
+  int16_t _rx_ps_last_error = RADIOLIB_ERR_NONE;
+  uint32_t n_rx_ps_arm_failures = 0;
   RxPowerSavingArmRetryState _rx_ps_arm_retry;
 
-  bool _nf_calib_active;
-  unsigned long _nf_last_calib;
-  unsigned long _nf_calib_deadline;
-  unsigned long _nf_sample_from;
+  // RXPS noise floor calibration window (continuous RX, sampled from loop())
+  bool _nf_calib_active = false;
+  unsigned long _nf_last_calib = 0;
+  unsigned long _nf_calib_deadline = 0;
+  unsigned long _nf_sample_from = 0;
 
   void idle();
   void startRecv();
@@ -50,9 +54,6 @@ protected:
   bool isPacketPendingOrReceiving();
   void prepareForRadioConfig();
   bool applyRxPowerSaving(bool enabled, uint32_t rx_us, uint32_t sleep_us);
-  void sampleNoiseFloorOnce();
-  void startFloorBatch();
-  bool publishNoiseFloor();
   void noiseFloorCalibCheck();
   void beginNoiseFloorCalib(unsigned long now);
   void endNoiseFloorCalib(unsigned long now);
@@ -83,17 +84,15 @@ protected:
    *           tell the two apart keep the conservative default.
   */
   virtual bool isReceivingHeader() { return true; }
+
   virtual void doResetAGC();
+  void startFloorBatch();
+  void publishNoiseFloor();
 
 public:
   RadioLibWrapper(PhysicalLayer& radio, mesh::MainBoard& board)
-      : _radio(&radio), _board(&board), _last_rssi(0), _last_snr(0), _last_metrics_valid(false),
-        _preamble_sf(0), _rx_ps_enabled(false), _rx_ps_armed(false),
-        _rx_ps_rx_us(RX_POWERSAVING_DEFAULT_RX_US),
-        _rx_ps_sleep_us(RX_POWERSAVING_DEFAULT_SLEEP_US), _rx_ps_eff_rx_us(0),
-        _rx_ps_eff_sleep_us(0), _rx_ps_last_error(RADIOLIB_ERR_NONE),
-        n_rx_ps_arm_failures(0), _nf_calib_active(false),
-        _nf_last_calib(0), _nf_calib_deadline(0), _nf_sample_from(0) {
+    : _radio(&radio), _board(&board), _floor_batch_start(0), _preamble_sf(0),
+      _preamble_millis(0), _max_packet_millis(0), _mid_packet(false) {
     n_recv = n_sent = n_recv_errors = 0;
   }
 
