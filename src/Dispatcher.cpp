@@ -16,6 +16,7 @@ namespace mesh {
 #define CAD_FAIL_MAX_DURATION_CEIL      12000   // a preset slower than this cannot be rescued by waiting
 #define CHANNEL_BUSY_MAX_DURATION_FLOOR   400   // a bare preamble detect never justifies more than this
 #define CAD_RETRY_MAX_SHIFT                 2   // busy backoff tops out at 4x the base retry delay
+#define CAD_RETRY_MAX_DELAY              1000   // ...and never waits longer than this between two probes
 
 #ifndef NOISE_FLOOR_CALIB_INTERVAL
   #define NOISE_FLOOR_CALIB_INTERVAL   2000     // 2 seconds
@@ -386,7 +387,10 @@ void Dispatcher::checkSend() {
       // Truncated exponential backoff. Re-probing on a fixed short period for seconds on end
       // is wasted work, and with hardware CAD enabled every probe takes the receiver off air.
       // The last wait is trimmed so the backoff never overshoots the deadline.
+      // The interval itself is capped as well: a wait is blind, and the channel may well have
+      // gone quiet just after the probe that started it.
       unsigned long d = (unsigned long)getCADFailRetryDelay() << cad_retry_shift;
+      if (d > CAD_RETRY_MAX_DELAY) d = CAD_RETRY_MAX_DELAY;
       if (cad_retry_shift < CAD_RETRY_MAX_SHIFT) cad_retry_shift++;
       unsigned long remaining = limit - busy_for;
       if (d > remaining) d = remaining > 0 ? remaining : 1;
