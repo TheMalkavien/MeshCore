@@ -120,30 +120,39 @@ public:
   #endif
 #endif
 
-inline bool rp2040_apply_clock_profile(uint32_t clock_mhz) {
-  // Already there: do nothing. set_sys_clock_khz() is not a no-op even for the frequency
-  // that is already running - it first parks clk_sys on the 48MHz USB PLL while it
-  // reprograms PLL_SYS. Re-applying the sleep profile would therefore run the core at
-  // 48MHz on the 0.90V it is already sitting at, every time sleep() is called again.
-  if (clock_get_hz(clk_sys) == clock_mhz * MHZ) {
-    return true;
+// clk_adc must be 48MHz whatever clk_sys does: the ADC is specified for that clock only.
+// The USB PLL provides it in every profile (it is never stopped here, the sleep profile
+// only reprograms PLL_SYS), so battery readings are valid in the sleep profile too.
+// A profile that one day stops PLL_USB has to bring it back around each ADC read.
+inline void rp2040_fix_derived_clocks() {
+  const uint32_t adc_src = (clocks_hw->clk[clk_adc].ctrl & CLOCKS_CLK_ADC_CTRL_AUXSRC_BITS)
+                           >> CLOCKS_CLK_ADC_CTRL_AUXSRC_LSB;
+  if (adc_src != CLOCKS_CLK_ADC_CTRL_AUXSRC_VALUE_CLKSRC_PLL_USB || clock_get_hz(clk_adc) != USB_CLK_HZ) {
+    clock_configure(clk_adc, 0, CLOCKS_CLK_ADC_CTRL_AUXSRC_VALUE_CLKSRC_PLL_USB, USB_CLK_HZ, USB_CLK_HZ);
   }
-  if (!set_sys_clock_khz(clock_mhz * KHZ, false)) {
-    // Requested frequency not achievable: clk_sys is unchanged, so leave the
-    // derived clocks alone rather than re-deriving them from a wrong base.
-    return false;
+  if (clock_get_hz(clk_rtc) != 46875) {
+    clock_configure(clk_rtc, 0, CLOCKS_CLK_RTC_CTRL_AUXSRC_VALUE_XOSC_CLKSRC, 12 * MHZ, 46875);
   }
+}
 
-  // Keep SPI, ADC and RTC on coherent clock sources after changing clk_sys.
-  clock_configure(clk_peri,
-                  0,
-                  CLOCKS_CLK_PERI_CTRL_AUXSRC_VALUE_CLK_SYS,
-                  clock_mhz * MHZ,
-                  clock_mhz * MHZ);
-  clock_configure(clk_adc, 0,
-                  CLOCKS_CLK_ADC_CTRL_AUXSRC_VALUE_CLKSRC_PLL_SYS,
-                  clock_mhz * MHZ, clock_mhz * MHZ);
-  clock_configure(clk_rtc, 0, CLOCKS_CLK_RTC_CTRL_AUXSRC_VALUE_XOSC_CLKSRC, 12 * MHZ, 46875);
+inline bool rp2040_apply_clock_profile(uint32_t clock_mhz) {
+  // Already there: leave clk_sys alone. set_sys_clock_khz() is not a no-op even for the
+  // frequency that is already running - it first parks clk_sys on the 48MHz USB PLL while
+  // it reprograms PLL_SYS. Re-applying the sleep profile would therefore run the core at
+  // 48MHz on the 0.90V it is already sitting at, every time sleep() is called again.
+  if (clock_get_hz(clk_sys) != clock_mhz * MHZ) {
+    if (!set_sys_clock_khz(clock_mhz * KHZ, false)) {
+      // Requested frequency not achievable: clk_sys is unchanged.
+      return false;
+    }
+    // Keep SPI on a clock coherent with clk_sys.
+    clock_configure(clk_peri,
+                    0,
+                    CLOCKS_CLK_PERI_CTRL_AUXSRC_VALUE_CLK_SYS,
+                    clock_mhz * MHZ,
+                    clock_mhz * MHZ);
+  }
+  rp2040_fix_derived_clocks();
   return true;
 }
 
