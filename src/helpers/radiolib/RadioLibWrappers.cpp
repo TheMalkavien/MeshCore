@@ -9,9 +9,9 @@
 #define STATE_INT_READY 16
 
 #define NUM_NOISE_FLOOR_SAMPLES  64
+#define MIN_NOISE_FLOOR_SAMPLES  12       // enough to publish a floor from a starved batch
 #define SAMPLING_THRESHOLD  14
-#define MIN_NOISE_FLOOR_SAMPLES 12
-#define NOISE_FLOOR_BATCH_TIMEOUT 30000
+#define NOISE_FLOOR_BATCH_TIMEOUT  30000  // ms a single calibration batch may take
 
 #define NF_CALIB_INTERVAL_MS 60000UL
 #define NF_CALIB_TIMEOUT_MS 5000UL
@@ -23,14 +23,16 @@ static RadioLibWrapper* g_wrapper_for_sleep = nullptr;
 // Optional board hooks for platforms that idle the MCU between radio events while
 // RadioLib owns the DIO1 interrupt callback. All three are weak no-ops by default.
 extern "C" void meshcore_on_lora_dio1_irq(void) __attribute__((weak));
-extern "C" void meshcore_on_lora_dio1_irq(void) { }
+extern "C" void meshcore_on_lora_dio1_irq(void) {
+}
 extern "C" bool meshcore_radio_irq_pending(void) __attribute__((weak));
-extern "C" bool meshcore_radio_irq_pending(void) { return (state & STATE_INT_READY) != 0; }
+extern "C" bool meshcore_radio_irq_pending(void) {
+  return (state & STATE_INT_READY) != 0;
+}
 extern "C" bool meshcore_radio_prepare_for_sleep(void) __attribute__((weak));
 extern "C" bool meshcore_radio_prepare_for_sleep(void) {
   return g_wrapper_for_sleep ? g_wrapper_for_sleep->prepareForSleep() : false;
 }
-
 
 // this function is called when a complete packet
 // is transmitted by the module
@@ -58,6 +60,7 @@ void RadioLibWrapper::begin() {
   _noise_floor = 0;
   _threshold = 0;
   _cad_enabled = false;
+  _mid_packet = false;
 
   // start average out some samples
   startFloorBatch();
@@ -69,8 +72,8 @@ void RadioLibWrapper::startFloorBatch() {
   _floor_batch_start = millis();
 }
 
-bool RadioLibWrapper::publishNoiseFloor() {
-  if (_num_floor_samples == 0 || _floor_sample_sum == 0) return false;
+void RadioLibWrapper::publishNoiseFloor() {
+  if (_num_floor_samples == 0) return;
 
   int32_t nf = _floor_sample_sum / (int32_t)_num_floor_samples;
   if (nf < -120) {
@@ -84,7 +87,6 @@ bool RadioLibWrapper::publishNoiseFloor() {
   MESH_DEBUG_PRINTLN("RadioLibWrapper: noise_floor = %d (%d samples)", (int)_noise_floor,
                      (int)_num_floor_samples);
   #endif
-  return true;
 }
 
 uint32_t RadioLibWrapper::getRngSeed() {
@@ -92,6 +94,9 @@ uint32_t RadioLibWrapper::getRngSeed() {
 }
 
 void RadioLibWrapper::setTxPower(int8_t dbm) {
+#if defined(USE_LR2021)
+  idle();
+#endif
   prepareForRadioConfig();
   _radio->setOutputPower(dbm);
 }
@@ -178,14 +183,6 @@ void RadioLibWrapper::resetAGC() {
   startFloorBatch();
 }
 
-void RadioLibWrapper::sampleNoiseFloorOnce() {
-  int rssi = getCurrentRSSI();
-  if (_floor_unfiltered || rssi < _noise_floor + SAMPLING_THRESHOLD) {  // only consider samples below current floor + sampling THRESHOLD
-    _num_floor_samples++;
-    _floor_sample_sum += rssi;
-  }
-}
-
 // Clear the RX/idle state so the next loop calls startRecv() again, without
 // dropping an STATE_INT_READY that the ISR may raise while we are in here.
 // A plain `state = STATE_IDLE` loses that flag (and with it, a received
@@ -230,7 +227,7 @@ void RadioLibWrapper::beginNoiseFloorCalib(unsigned long now) {
 }
 
 void RadioLibWrapper::endNoiseFloorCalib(unsigned long now) {
-  if (_num_floor_samples >= MIN_NOISE_FLOOR_SAMPLES) {
+  if (_num_floor_samples >= MIN_NOISE_FLOOR_SAMPLES && _floor_sample_sum != 0) {
     publishNoiseFloor();
   } else {
     // Starved (channel busy, or the floor rose past the sampling filter). Same policy as a
@@ -251,13 +248,23 @@ void RadioLibWrapper::endNoiseFloorCalib(unsigned long now) {
 void RadioLibWrapper::loop() {
   noiseFloorCalibCheck();
 
-  if (state == STATE_RX && _num_floor_samples < NUM_NOISE_FLOOR_SAMPLES) {
-    if (!_rx_ps_armed && !(_nf_calib_active && (long)(millis() - _nf_sample_from) < 0) &&
-        !isReceivingPacket()) {
-      sampleNoiseFloorOnce();
+  if (_num_floor_samples < NUM_NOISE_FLOOR_SAMPLES) {
+    // No RSSI read while duty-cycling (the chip is mostly asleep), nor before a
+    // calibration window has settled into continuous RX.
+    if (state == STATE_RX && !_rx_ps_armed &&
+        !(_nf_calib_active && (long)(millis() - _nf_sample_from) < 0) && !isReceivingPacket()) {
+      int rssi = getCurrentRSSI();
+      if (_floor_unfiltered || rssi < _noise_floor + SAMPLING_THRESHOLD) {  // only consider samples below current floor + sampling THRESHOLD
+        _num_floor_samples++;
+        _floor_sample_sum += rssi;
+      }
     }
-  } else if (_num_floor_samples >= NUM_NOISE_FLOOR_SAMPLES && publishNoiseFloor()) {
-    if (_nf_calib_active) endNoiseFloorCalib(millis());
+  } else if (_floor_sample_sum != 0) {
+    if (_nf_calib_active) {
+      endNoiseFloorCalib(millis());   // publishes, then hands the receiver back to the duty cycle
+    } else {
+      publishNoiseFloor();
+    }
   }
 }
 
@@ -462,11 +469,21 @@ int16_t RadioLibWrapper::performChannelScan() {
 }
 
 bool RadioLibWrapper::isChannelActive() {
-  // int.thresh: RSSI-based interference detection (relative to noise floor)
-  if (_threshold != 0 && !(_rx_ps_armed && isChipBusy()) &&
-      getCurrentRSSI() > _noise_floor + _threshold &&
-      !(_rx_ps_armed && isChipBusy()) &&
-      getCurrentRSSI() > _noise_floor + _threshold) return true;
+  // int.thresh: RSSI-based interference detection (relative to noise floor).
+  //
+  // Two reads, both required to be over the threshold. A single instantaneous RSSI sample has
+  // several dB of spread, and one high outlier is enough to stall a transmit for a whole retry
+  // period. A real carrier lasts hundreds of milliseconds, so it comfortably survives both
+  // reads; the second read only happens when the first was already over, so a free channel
+  // still costs exactly one SPI transaction.
+  //
+  // While duty-cycling, BUSY marks the chip's sleep phase: an SPI read there would wake it and
+  // break the cycle, so each read is skipped then and the channel taken as free.
+  if (_threshold != 0) {
+    float limit = (float)(_noise_floor + _threshold);
+    if (!(_rx_ps_armed && isChipBusy()) && getCurrentRSSI() > limit &&
+        !(_rx_ps_armed && isChipBusy()) && getCurrentRSSI() > limit) return true;
+  }
 
   // cad: hardware channel activity detection
   if (_cad_enabled) {
