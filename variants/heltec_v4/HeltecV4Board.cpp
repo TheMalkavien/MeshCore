@@ -10,6 +10,9 @@ void HeltecV4Board::begin() {
     loRaFEMControl.init();
 
     periph_power.begin();
+#if defined(HELTEC_V4_LOW_POWER_PROFILE)
+    configureLowPowerPins();
+#endif
     esp_reset_reason_t reason = esp_reset_reason();
     if (reason == ESP_RST_DEEPSLEEP) {
       long wakeup_source = esp_sleep_get_ext1_wakeup_status();
@@ -23,21 +26,34 @@ void HeltecV4Board::begin() {
   }
 
   void HeltecV4Board::onBeforeTransmit(void) {
+#if !defined(DISABLE_TX_LED) || (DISABLE_TX_LED == 0)
     digitalWrite(P_LORA_TX_LED, HIGH);   // turn TX LED on
+#endif
     loRaFEMControl.setTxModeEnable();
   }
 
   void HeltecV4Board::onAfterTransmit(void) {
+#if !defined(DISABLE_TX_LED) || (DISABLE_TX_LED == 0)
     digitalWrite(P_LORA_TX_LED, LOW);   // turn TX LED off
+#endif
     loRaFEMControl.setRxModeEnable();
   }
 
   void HeltecV4Board::powerOff() {
+#if defined(HELTEC_V4_LOW_POWER_PROFILE)
+    // Hibernation, not network standby: shut the FEM down first.
+    loRaFEMControl.setSleepModeEnable();
+#endif
     // Turn off PA
     digitalWrite(P_LORA_PA_POWER, LOW);
     rtc_gpio_hold_en((gpio_num_t)P_LORA_PA_POWER);
 
+#if defined(HELTEC_V4_LOW_POWER_PROFILE)
+    // The active-low user button is the only wake source.
+    ESP32Board::enterDeepSleep(0, PIN_USER_BTN, LOW);
+#else
     ESP32Board::powerOff();
+#endif
   }
 
   uint16_t HeltecV4Board::getBattMilliVolts()  {
