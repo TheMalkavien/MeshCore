@@ -102,6 +102,36 @@ void LoRaFEMControl::setRxModeEnableWhenMCUSleep(void)
     }
 }
 
+#if defined(HELTEC_V4_LOW_POWER_PROFILE)
+#include <driver/gpio.h>
+
+// Keeps the FEM controls driven across automatic light sleep. With
+// CONFIG_PM_SLP_DISABLE_GPIO every pad is isolated in sleep unless it selects a
+// sleep configuration of its own; the sleep output level comes from the normal
+// GPIO output register, so setTxModeEnable()/setRxModeEnable() need no rewrite.
+// Covers the V4.2 (GC1109) and the V4.3 (KCT8103L) pin mappings.
+void LoRaFEMControl::configureLightSleepPins(void)
+{
+#if defined(CONFIG_PM_SLP_DISABLE_GPIO) && CONFIG_PM_SLP_DISABLE_GPIO
+    int pins[3] = { P_LORA_PA_POWER, -1, -1 };
+    if (fem_type == GC1109_PA) {
+        pins[1] = P_LORA_GC1109_PA_EN;
+        pins[2] = P_LORA_GC1109_PA_TX_EN;
+    } else if (fem_type == KCT8103L_PA) {
+        pins[1] = P_LORA_KCT8103L_PA_CSD;
+        pins[2] = P_LORA_KCT8103L_PA_CTX;
+    }
+    for (int pin : pins) {
+        if (pin < 0) continue;
+        const gpio_num_t gpio = (gpio_num_t)pin;
+        (void)gpio_sleep_set_direction(gpio, GPIO_MODE_OUTPUT);
+        (void)gpio_sleep_set_pull_mode(gpio, GPIO_FLOATING);
+        (void)gpio_sleep_sel_en(gpio);
+    }
+#endif
+}
+#endif
+
 void LoRaFEMControl::setLNAEnable(bool enabled)
 {
     lna_enabled = enabled;

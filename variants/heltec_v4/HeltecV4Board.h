@@ -10,6 +10,9 @@
 #endif
 
 class HeltecV4Board : public ESP32Board {
+#if defined(HELTEC_V4_LOW_POWER_PROFILE)
+  void configureLowPowerPins();   // HeltecV4LowPower.cpp
+#endif
   KeyValueStore* _prefs = NULL;
 
   bool setLoRaFemLnaEnabled(bool enable);
