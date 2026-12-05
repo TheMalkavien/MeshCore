@@ -89,7 +89,9 @@ and t1000e_tracker from the corresponding integration/ESP32/tracker branches.
 
 The standalone C++ test tools/tests/rxps_v2_invariants.cpp checks actual SX126x
 register timing, catch margin, invalid/nonfinite input, impossible geometry and
-retry fallback over 7680 parameter combinations. On a native compiler:
+retry fallback over 7680 parameter combinations. It runs with the unit tests
+(`pio test -e native`, through test/test_rxps_v2) and on its own with a native
+compiler:
 
     c++ -std=c++17 -Isrc/helpers/radiolib tools/tests/rxps_v2_invariants.cpp src/helpers/radiolib/RXPowerSaving.cpp -o rxps-tests
     ./rxps-tests

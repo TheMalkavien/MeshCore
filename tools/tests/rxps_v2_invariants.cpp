@@ -1,11 +1,24 @@
+// RXPS v2 calculator invariants: real SX126x register timing, catch margin, invalid and
+// non-finite input, impossible geometry, arm-retry fallback.
+//
+// Runs with the unit tests:    pio test -e native -f test_rxps_v2
+// (test/test_rxps_v2 includes this file) or on its own with any host compiler:
+//
+//   c++ -std=c++17 -Isrc/helpers/radiolib tools/tests/rxps_v2_invariants.cpp \
+//       src/helpers/radiolib/RXPowerSaving.cpp -o rxps-tests && ./rxps-tests
 #include <initializer_list>
 #include "RXPowerSaving.h"
+#undef NDEBUG   // the checks are assert()s: never compile them out
 #include <assert.h>
 #include <cmath>
 #include <cstdio>
 #include <limits>
 
+#ifdef RXPS_V2_INVARIANTS_AS_FUNCTION
+int rxps_v2_invariants() {
+#else
 int main() {
+#endif
   unsigned accepted = 0, unavailable = 0;
   const float bandwidths[] = {7.8f, 10.4f, 15.6f, 20.8f, 31.25f, 41.7f, 62.5f, 125.f, 250.f, 500.f};
   for (uint8_t sf = 5; sf <= 12; ++sf)
@@ -56,4 +69,5 @@ int main() {
   normalizeRxPowerSavingConfig(&config, 8, 62.5f);
   assert(config.enabled == 1 && config.rx_us == 12345 && config.sleep_us == 12000);
   std::printf("RXPS: %u guarded geometries checked, %u unavailable; invalid inputs and retries passed\n", accepted, unavailable);
+  return 0;
 }
