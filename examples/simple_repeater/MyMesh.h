@@ -113,20 +113,23 @@ struct PendingPing {
 class MyMesh : public mesh::Mesh, public CommonCLICallbacks {
   struct FloodRetryEntry {
     uint8_t active;
+    uint8_t on_air;        // 0: a copy is still in the TX queue. 1: it was sent, the confirm window is running
     uint8_t retries_sent;
     uint8_t priority;
     uint8_t raw_len;
+    uint8_t own_hops;      // path hash count of the copy we transmit (0: we originated it)
+    uint8_t hash_size;     // path hash size (bytes) of that copy
     uint8_t hash[MAX_HASH_SIZE];
     uint8_t raw[MAX_TRANS_UNIT];
     unsigned long created_at;
-    unsigned long next_retry_at;
+    unsigned long next_retry_at;  // on_air: when to retry. Queued: when to stop waiting for the TX
     uint32_t wait_ms;
   };
 
   // Extensible custom prefs stored in /other_prefs, independent of NodePrefs.
   // Add new fields at the end only; bump OTHER_PREFS_VERSION on breaking changes.
   struct OtherPrefs {
-    uint8_t  flood_max_retries; // max retransmit attempts per flood packet
+    uint8_t  flood_max_retries; // max retransmit attempts per flood packet (0 = feature off)
     uint16_t flood_timeout_ms;  // minimum confirm window before first retry (ms)
   };
 
@@ -175,6 +178,7 @@ class MyMesh : public mesh::Mesh, public CommonCLICallbacks {
   uint32_t _flood_retry_confirmed;
   uint32_t _flood_retry_failed;
   uint32_t _flood_retry_retransmits;
+  uint8_t  _flood_retry_fail_streak;   // consecutive floods nobody was heard relaying
   OtherPrefs _other_prefs;
 #if defined(WITH_RS232_BRIDGE)
   RS232Bridge bridge;
@@ -196,6 +200,8 @@ class MyMesh : public mesh::Mesh, public CommonCLICallbacks {
   void formatPingSummary(char* out) const;
   void trackFloodForward(const mesh::Packet* pkt, mesh::DispatcherAction action);
   void markFloodHeard(const mesh::Packet* pkt);
+  void markFloodSent(const mesh::Packet* pkt);
+  bool floodRetryIsLeaf() const;
   void processFloodRetries();
   void clearFloodRetryState();
   void loadOtherPrefs();
