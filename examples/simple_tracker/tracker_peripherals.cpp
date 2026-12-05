@@ -7,6 +7,10 @@
   #include <nrf_soc.h>
 #endif
 
+#if defined(ESP32) && (TRACKER_DEEP_SLEEP_RADIO_WAKE == 1)
+  #include <driver/rtc_io.h>
+#endif
+
 #if defined(T1000_E)
 extern float t1000e_get_temperature(void);
 extern uint32_t t1000e_get_light(void);
@@ -267,6 +271,14 @@ static void trackerPlayExternalPowerUnplugBuzzerSequence() {
 }
 
 static void trackerInitPowerButtonPin() {
+#if defined(ESP32) && (TRACKER_DEEP_SLEEP_RADIO_WAKE == 1)
+  // the button is a deep sleep wake source (RTC IO): hand the pin back to the digital GPIO
+  #if defined(PIN_USER_BTN) && (PIN_USER_BTN >= 0)
+  if (rtc_gpio_is_valid_gpio((gpio_num_t)PIN_USER_BTN)) rtc_gpio_deinit((gpio_num_t)PIN_USER_BTN);
+  #elif defined(BUTTON_PIN) && (BUTTON_PIN >= 0)
+  if (rtc_gpio_is_valid_gpio((gpio_num_t)BUTTON_PIN)) rtc_gpio_deinit((gpio_num_t)BUTTON_PIN);
+  #endif
+#endif
 #if defined(PIN_USER_BTN) && (PIN_USER_BTN >= 0)
   #ifdef USER_BTN_PRESSED
     #if USER_BTN_PRESSED == HIGH

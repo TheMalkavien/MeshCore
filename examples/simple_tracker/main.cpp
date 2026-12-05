@@ -139,8 +139,11 @@ void setup() {
 #endif
 
 #if ENABLE_ADVERT_ON_BOOT == 1
-  the_mesh.sendSelfAdvertisement(16000, false);
-  TRACKER_DBG("boot advertisement sent");
+  // not when a packet woke the tracker in the middle of its sleep: it goes straight back
+  if (!the_mesh.isResumingSleep()) {
+    the_mesh.sendSelfAdvertisement(16000, false);
+    TRACKER_DBG("boot advertisement sent");
+  }
 #endif
   TRACKER_DBG("setup complete");
 }

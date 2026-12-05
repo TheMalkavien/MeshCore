@@ -7,6 +7,11 @@
 #if defined(ESP32)
   #include <driver/rtc_io.h>
   #include <esp_sleep.h>
+
+  // RTC time in microseconds; it keeps counting through deep sleep (private IDF header).
+  extern "C" uint64_t esp_clk_rtc_time(void);
+  // When the next tracking cycle is due, on that clock. Kept through deep sleep, 0 = not set.
+  RTC_DATA_ATTR static uint64_t tracker_cycle_due_rtc_us = 0;
 #endif
 
 #include "tracker_peripherals.h"
@@ -22,13 +27,9 @@ static int batteryPercentFromMilliVolts(uint16_t batteryMilliVolts) {
 
 template <typename T>
 static auto enterBoardDeepSleep(T& b, uint32_t secs, int) -> decltype(b.enterDeepSleep(secs, 0), void()) {
-#if defined(PIN_USER_BTN) && (PIN_USER_BTN >= 0)
-  b.enterDeepSleep(secs, PIN_USER_BTN);
-#elif defined(BUTTON_PIN) && (BUTTON_PIN >= 0)
-  b.enterDeepSleep(secs, BUTTON_PIN);
-#else
+  // No button wake here: the board helpers arm it as ext1 "any high", which fires at once
+  // with an active-low button (idle high).
   b.enterDeepSleep(secs, -1);
-#endif
 }
 
 template <typename T>
@@ -40,8 +41,54 @@ static void enterBoardDeepSleep(mesh::MainBoard& b, uint32_t secs, ...) {
   b.sleep(secs);
 }
 
-static void enterTimerOnlyDeepSleep(uint32_t secs) {
+#if defined(ESP32) && (TRACKER_DEEP_SLEEP_RADIO_WAKE == 1) && defined(P_LORA_DIO_1) && defined(P_LORA_NSS)
+  #define TRACKER_HAS_RADIO_WAKE 1
+  #if defined(PIN_USER_BTN) && (PIN_USER_BTN >= 0)
+    #define TRACKER_WAKE_BTN_PIN PIN_USER_BTN
+  #elif defined(BUTTON_PIN) && (BUTTON_PIN >= 0)
+    #define TRACKER_WAKE_BTN_PIN BUTTON_PIN
+  #endif
+
+// Deep sleep with the radio left in receive mode. Never returns: the wake is a reboot.
+static void trackerDeepSleepRadioWake(uint32_t secs) {
+  esp_sleep_disable_wakeup_source(ESP_SLEEP_WAKEUP_ALL);
+  esp_sleep_pd_config(ESP_PD_DOMAIN_RTC_PERIPH, ESP_PD_OPTION_ON);
+
+  // keep the DIO1 and NSS levels during deep sleep; DIO1 rises on a received packet
+  rtc_gpio_set_direction((gpio_num_t)P_LORA_DIO_1, RTC_GPIO_MODE_INPUT_ONLY);
+  rtc_gpio_pulldown_en((gpio_num_t)P_LORA_DIO_1);
+  rtc_gpio_hold_en((gpio_num_t)P_LORA_NSS);
+  esp_sleep_enable_ext1_wakeup(1ULL << P_LORA_DIO_1, ESP_EXT1_WAKEUP_ANY_HIGH);
+
+  #if defined(TRACKER_WAKE_BTN_PIN)
+  // The button gets its own source (ext0) and its own level: put in the ext1 "any high"
+  // mask with DIO1, an active-low button (idle high) would wake the board at once.
+    #if defined(USER_BTN_PRESSED) && (USER_BTN_PRESSED == HIGH)
+  rtc_gpio_pullup_dis((gpio_num_t)TRACKER_WAKE_BTN_PIN);
+  rtc_gpio_pulldown_en((gpio_num_t)TRACKER_WAKE_BTN_PIN);
+  esp_sleep_enable_ext0_wakeup((gpio_num_t)TRACKER_WAKE_BTN_PIN, 1);
+    #else
+  rtc_gpio_pulldown_dis((gpio_num_t)TRACKER_WAKE_BTN_PIN);
+  rtc_gpio_pullup_en((gpio_num_t)TRACKER_WAKE_BTN_PIN);
+  esp_sleep_enable_ext0_wakeup((gpio_num_t)TRACKER_WAKE_BTN_PIN, 0);
+    #endif
+  #endif
+
+  if (secs > 0) {
+    esp_sleep_enable_timer_wakeup((uint64_t)secs * 1000000ULL);
+  }
+
+  Serial.flush();
+  esp_deep_sleep_start();   // CPU halts here and never returns!
+}
+#endif
+
+static void enterBoardSleep(uint32_t secs) {
+#if defined(TRACKER_HAS_RADIO_WAKE)
+  trackerDeepSleepRadioWake(secs);
+#else
   enterBoardDeepSleep(board, secs, 0);
+#endif
 }
 
 template <typename T>
@@ -86,9 +133,32 @@ void TrackerMesh::begin(FILESYSTEM* fs) {
     Serial.println("Tracker: no private group key set, position reports are DISABLED (tracker group.psk <key>)");
   }
 #if defined(ESP32)
-  if (_sleep_enabled && esp_reset_reason() == ESP_RST_DEEPSLEEP) {
-    _next_measure_millis = millis() + TRACKER_SLEEP_DRAIN_RECHECK_MS;
-    TRACKER_DBG("wake from deep sleep: schedule next cycle in %ums", (unsigned)TRACKER_SLEEP_DRAIN_RECHECK_MS);
+  if (esp_reset_reason() == ESP_RST_DEEPSLEEP) {
+    // Only the timer and the button (ext0) start a cycle. Any other wake (a received packet,
+    // ext1) only opens a short awake window, then the tracker sleeps again for what is left
+    // of the interval: mesh traffic must not turn into GPS + transmit bursts.
+    esp_sleep_wakeup_cause_t cause = esp_sleep_get_wakeup_cause();
+    bool cycle_wake = (cause == ESP_SLEEP_WAKEUP_TIMER || cause == ESP_SLEEP_WAKEUP_EXT0);
+    uint64_t now = esp_clk_rtc_time();
+    uint64_t left_us = (tracker_cycle_due_rtc_us > now) ? (tracker_cycle_due_rtc_us - now) : 0;
+    bool time_left = left_us > 2000000ULL && left_us <= (uint64_t)_interval_secs * 1000000ULL;
+    if (_sleep_enabled && !cycle_wake && time_left) {
+      _sleep_resume_pending = true;
+      _sleep_waiting_for_queue_drain = true;
+      _sleep_drain_started_millis = millis();
+      _next_measure_millis = millis() + TRACKER_RADIO_WAKE_WINDOW_MS;
+      TRACKER_DBG("wake from deep sleep (cause=%d): no cycle, %lus left in the interval",
+        (int)cause, (unsigned long)(left_us / 1000000ULL));
+    } else {
+      tracker_cycle_due_rtc_us = 0;
+      if (_sleep_enabled) {
+        _next_measure_millis = millis() + TRACKER_SLEEP_DRAIN_RECHECK_MS;
+        TRACKER_DBG("wake from deep sleep (cause=%d): schedule next cycle in %ums",
+          (int)cause, (unsigned)TRACKER_SLEEP_DRAIN_RECHECK_MS);
+      }
+    }
+  } else {
+    tracker_cycle_due_rtc_us = 0;
   }
 #endif
 }
@@ -790,9 +860,27 @@ void TrackerMesh::sendGroupText(const char* text) {
   }
 }
 
-void TrackerMesh::enterTrackerSleep(uint32_t secs) {
+// Sleeps until the next cycle is due: a full interval after a cycle, or what is left of
+// the interval when a deep sleep was interrupted by something else than the timer.
+void TrackerMesh::enterTrackerSleep() {
+  uint32_t secs = _interval_secs;
+#if defined(ESP32)
+  uint64_t now = esp_clk_rtc_time();
+  if (_sleep_resume_pending && tracker_cycle_due_rtc_us > now) {
+    uint64_t left_secs = (tracker_cycle_due_rtc_us - now + 999999ULL) / 1000000ULL;
+    if (left_secs < secs) {
+      secs = (uint32_t)left_secs;
+    }
+    if (secs == 0) {
+      secs = 1;
+    }
+  } else {
+    tracker_cycle_due_rtc_us = now + (uint64_t)_interval_secs * 1000000ULL;
+  }
+  _sleep_resume_pending = false;
+#endif
   TRACKER_DBG("enter deep sleep (%lus)", (unsigned long)secs);
-  enterTimerOnlyDeepSleep(secs);
+  enterBoardSleep(secs);
 }
 
 void TrackerMesh::scheduleNextCycle() {
@@ -806,7 +894,7 @@ void TrackerMesh::scheduleNextCycle() {
     uint32_t pending = _mgr->getOutboundCount(0xFFFFFFFF);
     TRACKER_DBG("schedule: sleep=on pending=%lu interval=%lus", (unsigned long)pending, (unsigned long)_interval_secs);
     if (pending == 0) {
-      enterTrackerSleep(_interval_secs);
+      enterTrackerSleep();
       _sleep_waiting_for_queue_drain = false;
       _sleep_drain_started_millis = 0;
     } else {
@@ -832,14 +920,14 @@ void TrackerMesh::handleSleepQueueDrain() {
   bool force_sleep = waited_ms >= (TRACKER_SLEEP_FLUSH_TIMEOUT_SECS * 1000UL);
   if (pending == 0) {
     TRACKER_DBG("sleep queue drained after %lus", (unsigned long)waited_s);
-    enterTrackerSleep(_interval_secs);
+    enterTrackerSleep();
     _sleep_waiting_for_queue_drain = false;
     _sleep_drain_started_millis = 0;
     _next_measure_millis = millis() + TRACKER_SLEEP_DRAIN_RECHECK_MS;
     TRACKER_DBG("post-sleep wake window in %ums", (unsigned)TRACKER_SLEEP_DRAIN_RECHECK_MS);
   } else if (force_sleep) {
     TRACKER_DBG("sleep force after %lus with pending=%lu", (unsigned long)waited_s, (unsigned long)pending);
-    enterTrackerSleep(_interval_secs);
+    enterTrackerSleep();
     _sleep_waiting_for_queue_drain = false;
     _sleep_drain_started_millis = 0;
     _next_measure_millis = millis() + TRACKER_SLEEP_DRAIN_RECHECK_MS;
@@ -855,6 +943,7 @@ void TrackerMesh::handleSleepQueueDrain() {
 
 void TrackerMesh::startTrackingCycle() {
   _tracking_in_progress = true;
+  _sleep_resume_pending = false;   // a cycle starts a new interval
   _tracking_started_millis = millis();
   _last_wait_log_millis = _tracking_started_millis;
   TRACKER_DBG("tracking cycle started");

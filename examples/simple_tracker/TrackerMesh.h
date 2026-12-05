@@ -11,6 +11,8 @@ public:
   void begin(FILESYSTEM* fs);
   void queueImmediateCycle(const char* origin = "manual");
   void loop();
+  // true after a wake that must not start a cycle (e.g. a received packet during deep sleep)
+  bool isResumingSleep() const { return _sleep_resume_pending; }
 
 protected:
   void onSensorDataRead() override;
@@ -64,6 +66,7 @@ private:
   unsigned long _next_measure_millis = 0;
   bool _sleep_waiting_for_queue_drain = false;
   unsigned long _sleep_drain_started_millis = 0;
+  bool _sleep_resume_pending = false;   // woken mid-interval (not by timer/button): go back to sleep
   mesh::GroupChannel _group_channel;
   bool _group_ready = false;
   bool _group_psk_is_default = true;
@@ -117,7 +120,7 @@ private:
   const char* groupSenderName();
   bool groupTextFits(const char* text);
   void sendGroupText(const char* text);
-  void enterTrackerSleep(uint32_t secs);
+  void enterTrackerSleep();
   void scheduleNextCycle();
   void handleSleepQueueDrain();
   void startTrackingCycle();

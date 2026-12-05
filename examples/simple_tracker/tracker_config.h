@@ -51,6 +51,19 @@
   #endif
 #endif
 
+// ESP32 deep sleep between cycles:
+//  0 = board default (ESP32Board::enterDeepSleep: radio off, timer wake only)
+//  1 = radio left listening; wake on the timer, on a received packet (DIO1) or on the user
+//      button. Only the timer and the button start a cycle: after a packet the tracker stays
+//      awake for TRACKER_RADIO_WAKE_WINDOW_MS, then sleeps for the rest of the interval.
+#ifndef TRACKER_DEEP_SLEEP_RADIO_WAKE
+  #define TRACKER_DEEP_SLEEP_RADIO_WAKE 0
+#endif
+
+#ifndef TRACKER_RADIO_WAKE_WINDOW_MS
+  #define TRACKER_RADIO_WAKE_WINDOW_MS 5000
+#endif
+
 #ifndef TRACKER_BOOT_GRACE_SECS
   #define TRACKER_BOOT_GRACE_SECS 3
 #endif
