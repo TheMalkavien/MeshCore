@@ -99,8 +99,15 @@ En mode `USB`, il tente :
 - **Identité de carte** (détection optionnelle) : si la cible annonce `board=<id>` dans sa
   réponse START **et** que l'image contient le marqueur `MCOTA-BOARD:<id>` (ASCII, terminé
   par un octet nul), les deux sont comparés. S'ils diffèrent, l'envoi est bloqué et ne
-  repart que sur confirmation explicite. Si l'un des deux manque — firmware ou image
-  antérieurs à ce marqueur — le journal le note et rien ne change.
+  repart que sur confirmation explicite ; la dérogation est alors transmise à la cible
+  (`anyboard` dans le `BEGIN`), qui contrôle elle aussi le marqueur de l'image reçue et la
+  refuserait sinon (`Err - wrong image: board …`). Si l'un des deux manque — firmware ou image
+  antérieurs à ce marqueur — le journal le note et rien ne change ; une image sans marqueur
+  face à une cible qui s'identifie reçoit un avertissement plus net (build peut-être sans OTA
+  LoRa). L'identifiant désigne la carte (répertoire `variants/<id>`), pas l'environnement :
+  changer d'env sur la même carte n'est pas un écart. Le marqueur est cherché dans la forme
+  brute de l'image, quel que soit le fichier fourni (`.bin`, `.bin.gz`, `.uf2`, `.hex`,
+  zip DFU).
 - Reprise de session si `start ota` retourne `already running` (le `BEGIN` n'est pas renvoyé, y compris à offset 0).
   Pour que la reprise soit possible, une cible simplement **muette** (checkpoints `STATUS` en
   timeout, aucune réponse invalide) ne reçoit plus d'`ABORT` : sa session reste ouverte, et

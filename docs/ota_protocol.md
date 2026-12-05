@@ -37,7 +37,7 @@ or typed on the serial console:
 
 ```
 start ota
-ota begin <size> <md5> [<ack_every>]
+ota begin <size> <md5> [<ack_every>] [anyboard]
 ota write [<offset>] <hex>
 ota status
 ota end
@@ -58,6 +58,8 @@ to commands.
 - `ack_every`: optional, 1..64, default 1. In text transport an in-order `ota write`
   is answered `OK` once every `ack_every` chunks (and always on the last chunk); the
   others get no reply.
+- `anyboard`: optional, literal. Waives the target's board check for this session
+  (see [Board identity](#board-identity)).
 - `offset`: optional decimal byte offset. Without it the chunk is taken to start at
   the current contiguous position.
 - `hex`: chunk bytes, hex encoded, at most 160 bytes once decoded (in practice the
@@ -87,7 +89,7 @@ RESPONSE payload:
 | Opcode | Name   | Data | Reply |
 |--------|--------|------|-------|
 | 1 | START  | none | as `start ota` |
-| 2 | BEGIN  | `size:u32 LE`, `ack_every:u8` (1..64), `md5:16 raw bytes` | as `ota begin` |
+| 2 | BEGIN  | `size:u32 LE`, `ack_every:u8` (1..64; bit 7 = `anyboard`), `md5:16 raw bytes` | as `ota begin` |
 | 3 | WRITE  | `offset:u32 LE`, `len:u8` (1..160), `len` chunk bytes | **never replied** |
 | 4 | END    | none | as `ota end` |
 | 5 | STATUS | none, or `flags:u8`, `chunk:u8` | as `ota status` |
@@ -98,7 +100,10 @@ Notes:
 - All integers are little-endian. Because of the cipher padding the receiver cannot
   trust the datagram length: WRITE carries an explicit `len`, and BEGIN takes the MD5
   to be present when at least 21 data bytes are (otherwise `Err - MD5 required`).
-- `ack_every` is validated in BEGIN but has no effect in binary transport.
+- `ack_every` is validated in BEGIN but has no effect in binary transport. Bit 7 of
+  its byte (`0x80`) is the binary form of `anyboard`; a firmware older than the board
+  check answers it `Err - ack_every range 1..64`, and a client only sets it for a
+  target that announced `board=`.
 - **WRITE is never answered**, neither `OK` nor an error. The radio is half-duplex: a
   reply in the middle of a burst would make the target deaf to the chunks that follow.
   Progress and resynchronisation go through STATUS only. As a consequence a WRITE does
@@ -124,9 +129,9 @@ idle --START--> armed --BEGIN--> active --END (complete, verified)--> staged --r
 Opens (arms) a session and allocates the staging buffer. Reply:
 
 ```
-OK - OTA ready (<n>kB free, blk=<bytes>, gz=<0|1>, nack=miss, mb=1)      ESP32, nRF52
-OK - OTA ready (<n>kB free, blk=<bytes>, nack=miss, mb=1, vtor=<hex8>)   RP2040
-OK - OTA ready (blk=<bytes>, nack=miss, mb=1, vtor=<hex8>)               RP2040, free space unknown
+OK - OTA ready (<n>kB free, blk=<bytes>, gz=<0|1>, nack=miss, mb=1, board=<id>)      ESP32, nRF52
+OK - OTA ready (<n>kB free, blk=<bytes>, nack=miss, mb=1, vtor=<hex8>, board=<id>)   RP2040
+OK - OTA ready (blk=<bytes>, nack=miss, mb=1, vtor=<hex8>, board=<id>)               RP2040, free space unknown
 ```
 
 | Field | Meaning |
@@ -137,6 +142,7 @@ OK - OTA ready (blk=<bytes>, nack=miss, mb=1, vtor=<hex8>)               RP2040,
 | `nack=miss` | STATUS reports what is missing in the current block (selective repair) |
 | `mb=1` | STATUS can return the miss bitmap (every platform; ESP32 and nRF52 firmware older than the shared receiver did not have it) |
 | `vtor=` | RP2040: address of the node's vector table (hex). Lets the client refuse an image linked for another flash layout before sending it |
+| `board=` | Which board this firmware was built for, 1..32 characters of `A-Z a-z 0-9 . _ + -` (see [Board identity](#board-identity)). Always the last field, given whole or not at all. Absent on firmware older than the board identity, or built without one |
 
 START on a session that is already transferring answers `Err - OTA already running`.
 Other errors: `Err - no OTA partition`, `Err - LittleFS unavailable`.
@@ -146,13 +152,13 @@ Other errors: `Err - no OTA partition`, `Err - LittleFS unavailable`.
 Declares the size and the MD5 of the byte stream. Reply `OK - OTA begin`.
 Errors include `Err - run 'start ota' first`, `Err - OTA already running`,
 `Err - bad OTA size`, `Err - MD5 required`, `Err - bad MD5 value`,
-`Err - ack_every range 1..64`, `Err - image too big`, `Err - begin failed (<code>)`,
+`Err - ack_every range 1..64`, `Err - too many args`, `Err - image too big`, `Err - begin failed (<code>)`,
 `Err - no mem for gzip` (ESP32: the inflater is allocated here, so that a node short
 of memory says so before anything is sent).
 
 **BEGIN is idempotent** as long as not a single byte of the stream has been received:
-if the reply is lost and the client repeats the same BEGIN (same size, MD5 and
-`ack_every`), `OK - OTA begin` is returned again and nothing changes. A BEGIN with
+if the reply is lost and the client repeats the same BEGIN (same size, MD5,
+`ack_every` and `anyboard`), `OK - OTA begin` is returned again and nothing changes. A BEGIN with
 other parameters, or any BEGIN once data has arrived, is answered
 `Err - OTA already running`.
 
@@ -169,6 +175,9 @@ On RP2040 the first bytes of the image are checked as soon as they are in, and a
 image linked for another flash layout drops the session with
 `Err - wrong image: vtor <hex8>, node <hex8>` (then repeated by STATUS until the next
 START, since a binary WRITE has no reply to carry it).
+On every platform an image that carries another board's marker drops the session
+with `Err - wrong image: board <image id>, node <node id>`, reported the same way
+(see [Board identity](#board-identity) for when each platform can tell).
 
 ### Block window and repair
 
@@ -216,10 +225,13 @@ Outside an active transfer STATUS answers one of:
 ```
 OTA armed                      session open, no BEGIN yet
 OTA staged, reboot now         END succeeded, waiting for the reboot
-OTA idle                       no session
-OTA idle (last apply <result>) nRF52: outcome of the last apply at boot
-Err - ...                      RP2040: why the last session was dropped
+OTA idle board=<id>            no session (`board=` as in START, when the build has one)
+OTA idle (last apply <result>) board=<id>   nRF52: outcome of the last apply at boot
+Err - wrong image: ...         why the last session was dropped (wrong board; on
+                               RP2040 also wrong flash layout), until the next START
 ```
+
+A client recognises the idle answers by the word `idle`, not by the whole string.
 
 ### END
 
@@ -235,7 +247,8 @@ OK - OTA staged, reboot now
 image is staged, the same reply is returned. Errors include
 `Err - size mismatch (<received>/<expected>)`, `Err - MD5 mismatch`,
 `Err - gzip stream truncated`, `Err - gzip size mismatch`, `Err - end failed (<code>)`,
-`Err - OTA not started`. An END that fails verification drops the session: a new START
+`Err - OTA not started`, `Err - wrong image: board <image id>, node <node id>` (nRF52,
+where the board marker is only readable once the image is decompressed by the dry run). An END that fails verification drops the session: a new START
 is needed.
 
 END does **not** reboot.
@@ -329,6 +342,57 @@ Limits:
   transfer had already pushed its counter ahead before a new START. It is accepted
   again once its clock has passed the stored value.
 
+## Board identity
+
+An image built for another board can leave a node deaf, with nothing left to report
+it. Every firmware that embeds this receiver therefore names its board twice, from
+one and the same string:
+
+- in the image: the ASCII marker `MCOTA-BOARD:<id>` followed by a NUL byte, in clear
+  in the uncompressed image, exactly once;
+- in the START reply (and the idle STATUS): `board=<id>`.
+
+`<id>` identifies the **board**, not the build environment: it is the variant
+directory of the environment (`variants/<id>`, where the pin definitions live),
+unless the environment sets `custom_ota_board_id` (boards that share a variant
+directory but are wired differently, e.g. `rp_mini_e22_v2`). All the environments of
+one board - repeater, room server, with or without LoRa OTA - share it, so moving a
+node from one to another is not a mismatch. The id is injected at build time as
+`-D OTA_BOARD_ID="<id>"` by `tools/ota_board_id.py`; a build without the macro has
+neither marker nor field. Comparison is exact and case sensitive.
+
+Two checks, both of which only ever refuse when **both** ids are known and differ:
+
+1. **Client, before sending anything**: `board=` of the START reply against the
+   marker found in the uncompressed image file. On a mismatch the web tool blocks and
+   asks for an explicit confirmation. If the target does not announce `board=`, or
+   the image has no marker, it only logs it. An image without marker sent to a target
+   that does announce `board=` gets a stronger warning: it is either older than the
+   marker or built without the LoRa OTA receiver, after which the node could no
+   longer be updated over LoRa.
+2. **Target, on the uncompressed image as it comes in**: the first well-formed marker
+   (prefix, 1..48 printable non-space ASCII characters, NUL) decides; if its id
+   differs, the session is dropped with
+   `Err - wrong image: board <image id>, node <node id>`. An image with **no** marker
+   is accepted, so that going back to a firmware older than the marker stays
+   possible. A marker that straddles two blocks is found.
+
+   | Platform | Raw image | gzip image |
+   |----------|-----------|------------|
+   | ESP32 | checked block by block, before the block is written | checked on the output of the inflater, before it is written |
+   | nRF52 | n/a (gzip is mandatory) | checked at END, during the decompression dry run; nothing is armed on a mismatch |
+   | RP2040 | checked block by block, before the block is written | **not checked**: the node stores the gzip stream as received and its bootloader inflates it. Only the client check protects this case |
+
+   In binary transport the refusal reaches the client through the STATUS that follows
+   (or as the END reply on nRF52), and STATUS keeps returning it until the next START.
+
+**Override.** An admin who really means to flash an image carrying another id (a
+board renamed between two firmware versions, a deliberately generic build) adds
+`anyboard` to BEGIN - bit 7 of the `ack_every` byte in binary transport. The target
+then skips its check for that session only. The web tool sets it when, and only
+when, the user confirmed the mismatch dialog. A client that does not know the
+override (older tool) cannot push a mismatching image past a target that checks.
+
 ## Compatibility rules
 
 The protocol is extended without versioning; old and new peers must keep working
@@ -343,7 +407,8 @@ together in both directions.
   ignore fields it does not know and must not depend on their order beyond what is
   documented here; it finds `<received>/<expected>` right after `OTA active`.
 - A missing capability field means the capability is absent (`gz`, `mb`, `vtor`,
-  `nack`).
+  `nack`). A missing `board=`, or an image without the board marker, means "unknown":
+  nothing is refused on that ground, by either side.
 - Success replies start with `OK`, failures with `Err`. A client must treat any reply
   starting with `Err` as a failure, including strings it does not know.
 - A target ignores trailing request bytes it does not understand.

@@ -43,6 +43,9 @@ private:
   size_t _flashed_size;   // bytes already committed to the staging area
   void *_md5_ctx;         // ota_md5_ctx, allocated for the duration of a transfer
 
+  struct BoardTap;
+  static void boardTap(void *ctx, const uint8_t *data, size_t len);
+
   bool armRecord(char reply[]);
 };
 

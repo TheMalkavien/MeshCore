@@ -334,22 +334,52 @@ async function expectReject(promise, pattern) {
     assert.strictEqual(sim.counts.WRITE || 0, 0);
     assert.strictEqual(sim.counts.ABORT, 1, "la session armée par START est refermée");
 
-    // Différente, dérogation explicite : le transfert se fait.
+    // Différente, dérogation explicite : le transfert se fait, et la dérogation
+    // est transmise à la cible (bit 7 de l'octet ack_every du BEGIN), qui sinon
+    // refuserait elle-même l'image.
+    const beginAck = [];
+    const hooks = { BEGIN: ({ payload }) => { beginAck.push(payload[4]); } };
     confirmAnswers = [true];
     confirmAsked = [];
-    sim = makeSim(app, { startReply: reply("heltec_v4") });
+    sim = makeSim(app, { startReply: reply("heltec_v4"), hooks });
     await runBinaryOta(prepare(app, sim, fw));
     assert.strictEqual(confirmAsked.length, 1);
     assert.ok(Buffer.from(fw).equals(sim.received));
     assert.ok(log.some((l) => /Dérogation/.test(l)));
+    assert.deepStrictEqual(beginAck, [0x80 | 4], "BEGIN : anyboard + ack_every inchangé");
 
-    // Identique : aucune question.
+    // Identique : aucune question, BEGIN historique.
     confirmAnswers = [];
     confirmAsked = [];
-    sim = makeSim(app, { startReply: reply("rak4631") });
+    beginAck.length = 0;
+    sim = makeSim(app, { startReply: reply("rak4631"), hooks });
     await runBinaryOta(prepare(app, sim, fw));
     assert.strictEqual(confirmAsked.length, 0);
     assert.ok(Buffer.from(fw).equals(sim.received));
+    assert.deepStrictEqual(beginAck, [4]);
+
+    // La cible refuse quand même (outil sans dérogation, ou marqueur vu par elle
+    // seule) : son refus arrive par le STATUS, erreur définitive et lisible.
+    sim = makeSim(app, {
+      startReply: reply("rak4631"),
+      hooks: { STATUS: () => ({ replyText: "Err - wrong image: board heltec_v3, node rak4631", error: null }) },
+    });
+    await expectReject(runBinaryOta(prepare(app, sim, fw)), /Image refusée par la cible : Err - wrong image: board heltec_v3/);
+
+    // Transport texte : même dérogation, en clair dans la commande.
+    {
+      const begins = [];
+      const textHooks = { "ota begin": ({ cmd }) => { begins.push(cmd); } };
+      confirmAnswers = [true];
+      sim = makeSim(app, { startReply: reply("heltec_v4"), textHooks });
+      await runTextOta({ ...prepare(app, sim, fw), chunkSizeInput: 60 });
+      assert.ok(/^ota begin 3000 [0-9a-f]{32} \d+ anyboard$/.test(begins[0]), begins[0]);
+      begins.length = 0;
+      sim = makeSim(app, { startReply: reply("rak4631"), textHooks });
+      await runTextOta({ ...prepare(app, sim, fw), chunkSizeInput: 60 });
+      assert.ok(/^ota begin 3000 [0-9a-f]{32} \d+$/.test(begins[0]), begins[0]);
+      confirmAsked = [];
+    }
 
     // Cible sans board= (firmware déployé) avec image marquée, et l'inverse :
     // simple note, aucune question, transfert normal.
@@ -359,6 +389,9 @@ async function expectReject(promise, pattern) {
     await runBinaryOta(prepare(app, sim, makeFirmware(3000)));
     assert.strictEqual(confirmAsked.length, 0);
     assert.ok(sim.received);
+    // … mais une cible qui s'identifie face à une image sans marqueur, c'est
+    // peut-être un build sans OTA LoRa : l'avertissement le dit.
+    assert.ok(log.some((l) => /ATTENTION : la cible annonce la carte « heltec_v4 » mais l'image ne porte aucun marqueur/.test(l)));
   }
 
   // ── 9. ESP32 sans décompresseur (gz=0) : image sans magic 0xE9 refusée ───

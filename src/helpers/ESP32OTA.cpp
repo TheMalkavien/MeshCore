@@ -78,7 +78,18 @@ class ESP32OTAGzInflater {
 public:
   MD5Builder md5;
 
+  // Sees every inflated byte, in order, before it is written: the only place
+  // where the image exists uncompressed on its way in, which is what the board
+  // check needs. A false return stops the transfer; the tap reports the reason
+  // itself, feed() then leaves err[] empty.
+  bool (*tap)(void *ctx, const uint8_t *data, size_t len);
+  void *tap_ctx;
+  bool tap_refused;
+
   ESP32OTAGzInflater() {
+    tap = NULL;
+    tap_ctx = NULL;
+    tap_refused = false;
     tinfl_init(&_inflator);
     _window_pos = 0;
     _total_out = 0;
@@ -112,6 +123,10 @@ public:
                                          _window, _window + _window_pos, &out_sz,
                                          TINFL_FLAG_HAS_MORE_INPUT);
       if (out_sz > 0) {
+        if (tap != NULL && !tap(tap_ctx, _window + _window_pos, out_sz)) {
+          tap_refused = true;
+          return false;
+        }
         size_t written = Update.write(_window + _window_pos, out_sz);
         if (written != out_sz) {
           strcpy(err, "flash write failed");
@@ -394,6 +409,19 @@ bool ESP32OTAController::beginUpdater(const uint8_t *first_bytes, size_t first_l
   return true;
 }
 
+// The inflated image goes through the session's board check (a raw stream is
+// checked by the session itself): an image built for another board is refused
+// while it arrives, long before 'end' could make it the boot partition.
+struct ESP32OTAController::BoardTap {
+  ESP32OTAController *self;
+  char *reply;
+};
+
+bool ESP32OTAController::boardTap(void *ctx, const uint8_t *data, size_t len) {
+  BoardTap *t = (BoardTap *) ctx;
+  return t->self->checkImageBytes(data, len, t->reply);
+}
+
 bool ESP32OTAController::backendWrite(const uint8_t *data, size_t len, char reply[]) {
   if (!_update_started && !beginUpdater(data, len, reply)) {
     return false;
@@ -403,8 +431,12 @@ bool ESP32OTAController::backendWrite(const uint8_t *data, size_t len, char repl
   if (_gz_mode) {
     char cause[48];
     cause[0] = 0;
+    BoardTap tap = { this, reply };
+    _gz->tap = boardTap;
+    _gz->tap_ctx = &tap;
     if (!_gz->feed(data, len, cause)) {
-      sprintf(reply, "Err - %s", cause[0] ? cause : "gzip failed");
+      // A refusal by the board check has already written its own reply.
+      if (!_gz->tap_refused) sprintf(reply, "Err - %s", cause[0] ? cause : "gzip failed");
       return false;
     }
     return true;

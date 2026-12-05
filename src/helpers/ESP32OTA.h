@@ -36,6 +36,9 @@ private:
   bool _gz_mode;
   ESP32OTAGzInflater *_gz;   // from 'begin' until the stream turns out to be raw, or the session ends
 
+  struct BoardTap;
+  static bool boardTap(void *ctx, const uint8_t *data, size_t len);
+
   bool beginUpdater(const uint8_t *first_bytes, size_t first_len, char reply[]);
   void freeInflater();
 };

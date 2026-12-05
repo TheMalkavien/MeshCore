@@ -36,6 +36,14 @@
   #define OTA_DEBUG_PRINTLN(...)
 #endif
 
+// Board identity. A build that defines OTA_BOARD_ID (a quoted string, injected
+// by tools/ota_board_id.py: the variant directory unless the env overrides it)
+// carries the marker "MCOTA-BOARD:<id>\0" in its image and advertises
+// 'board=<id>' at START. Both come from one array (LoRaOTASession.cpp), so what
+// a node announces is by construction what a client finds in its image.
+#define LORA_OTA_BOARD_ID_MAX       32   // what a node may be named
+#define LORA_OTA_BOARD_SCAN_ID_MAX  48   // longest id recognised in an incoming image
+
 // Receiving side of the LoRa OTA protocol (docs/ota_protocol.md), shared by
 // every platform: command parsing on both transports, session state, the block
 // window with its out-of-order segments, what STATUS reports, acknowledgements
@@ -60,6 +68,9 @@ public:
   bool handleCommand(const char *command, char reply[]);
   bool handleBinaryCommand(uint8_t opcode, const uint8_t *payload, size_t payload_len, char reply[]);
   bool isSleepInhibited() const;
+
+  // This build's board id, or NULL when it was built without OTA_BOARD_ID.
+  static const char *boardId();
 
   // Cheap enough for every loop(): drops a session whose client went away
   // (stage buffer, backend resources, partial image) without waiting for the
@@ -145,6 +156,16 @@ protected:
   void clearSession();   // reset the state only
   void dropSession();    // backendAbort(false), then clearSession()
 
+  // Board check: the next bytes, in order, of the UNCOMPRESSED image. The base
+  // feeds it itself when the stream is a raw image; a backend that inflates a
+  // gzip stream on the node passes the inflated output here. Looks for another
+  // board's "MCOTA-BOARD:<id>\0" (the marker may straddle two calls). False
+  // when the image names a different board: reply[] is set, the refusal is kept
+  // for STATUS, and the caller must fail the transfer. An image with no marker
+  // at all is accepted: it predates the marker, and going back to such a
+  // firmware has to stay possible.
+  bool checkImageBytes(const uint8_t *data, size_t len, char reply[]);
+
   static const char *skipSpaces(const char *p);
   static bool isValidHexChar(char c);
   static bool decodeHex(const char *hex, size_t hex_len, uint8_t *out, size_t max_out, size_t *out_len);
@@ -171,6 +192,16 @@ private:
   // timestamp would read as 'just staged' again each time millis() wraps (49.7 days).
   mutable bool _reboot_grace;       // sleep inhibited for the reboot command
   bool _head_checked;
+  bool _any_board;                  // 'begin ... anyboard': the admin forces another board's image
+  bool _stream_typed;               // first bytes seen: _stream_raw is meaningful
+  bool _stream_raw;                 // not gzip: the base runs the board check on the stream itself
+  uint8_t _scan_state;              // board check: SCAN_* (see LoRaOTASession.cpp)
+  uint8_t _scan_pos;                // chars of the marker prefix / of the id matched so far
+  char _scan_id[LORA_OTA_BOARD_SCAN_ID_MAX + 1];
+  // Why the last transfer was refused by the board check. Outlives the session
+  // it ended, until the next START: in binary transport the write that hits
+  // the marker has no reply, so the next STATUS has to carry it.
+  char _refusal[128];
   uint8_t _stage_range_count;
   uint16_t _ack_every_chunks;
   uint16_t _chunks_since_ack;
@@ -188,7 +219,8 @@ private:
   void touch();
   bool beginAllowed(char reply[]);
   bool commandBegin(const char *args, char reply[]);
-  bool doBegin(size_t size, const char *md5_hex, uint16_t ack_every, char reply[]);
+  bool doBegin(size_t size, const char *md5_hex, uint16_t ack_every, bool any_board, char reply[]);
+  void resetBoardScan();
   bool commandWrite(const char *args, char reply[]);
   bool commandEnd(char reply[]);
   void commandAbort(char reply[]);

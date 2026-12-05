@@ -11,6 +11,8 @@
 
 const assert = require("assert");
 const crypto = require("crypto");
+const fs = require("fs");
+const path = require("path");
 const { loadApp } = require("./web_ota_sandbox.cjs");
 
 const app = loadApp({ fastTimers: true });
@@ -364,6 +366,74 @@ const ascii = (s) => Buffer.from(s, "latin1");
   same(calls, ["radio 869.618,62.5,8,8", "var rxps=1"]);
   assert.strictEqual(loadPendingRestore(KEY_A), null);
   assert.strictEqual(ls.getItem(V2), null);
+
+  // ── Marqueur de carte à travers les formats d'entrée ───────────────────────
+  // Le marqueur est cherché dans la forme brute : il doit survivre à chaque
+  // conversion (UF2 RP2040, Intel HEX et zip DFU nRF52), y compris à cheval sur
+  // deux blocs UF2 / deux enregistrements HEX.
+  {
+    const formats = loadApp({ fastTimers: true, globals: { DecompressionStream, Response, ReadableStream } });
+    formats.captureLog();
+    // Les convertisseurs exigent un Uint8Array de LEUR realm (instanceof).
+    const bytes = formats.run("(b) => new Uint8Array(b)");
+    const { convertUf2ToBin, convertIntelHexToBin, extractDfuZipImage, find } = formats.run(
+      "({ convertUf2ToBin, convertIntelHexToBin, extractDfuZipImage, find: findImageBoardMarker })"
+    );
+
+    // UF2 RP2040 synthétique : blocs de 256 octets à partir de 0x10000000, le
+    // marqueur à cheval sur les blocs 1 et 2.
+    const raw = Buffer.alloc(1024, 0x5a);
+    Buffer.from("MCOTA-BOARD:waveshare_rp2040_lora\0", "latin1").copy(raw, 500);
+    const uf2 = Buffer.alloc(4 * 512);
+    for (let b = 0; b < 4; b += 1) {
+      const o = b * 512;
+      uf2.writeUInt32LE(0x0a324655, o);
+      uf2.writeUInt32LE(0x9e5d5157, o + 4);
+      uf2.writeUInt32LE(0x2000, o + 8);
+      uf2.writeUInt32LE(0x10000000 + b * 256, o + 12);
+      uf2.writeUInt32LE(256, o + 16);
+      uf2.writeUInt32LE(b, o + 20);
+      uf2.writeUInt32LE(4, o + 24);
+      uf2.writeUInt32LE(0xe48bff56, o + 28);
+      raw.copy(uf2, o + 32, b * 256, b * 256 + 256);
+      uf2.writeUInt32LE(0x0ab16f30, o + 508);
+    }
+    assert.strictEqual(find(convertUf2ToBin(bytes(uf2))), "waveshare_rp2040_lora", "UF2 synthétique");
+
+    // Intel HEX nRF52 synthétique : enregistrements de 16 octets à 0x26000.
+    const hexImg = Buffer.alloc(256, 0x5a);
+    Buffer.from("MCOTA-BOARD:rak3401\0", "latin1").copy(hexImg, 27);
+    const rec = (addr, type, data) => {
+      const body = Buffer.concat([Buffer.from([data.length, (addr >> 8) & 0xff, addr & 0xff, type]), data]);
+      const sum = (-body.reduce((a, v) => a + v, 0)) & 0xff;
+      return `:${Buffer.concat([body, Buffer.from([sum])]).toString("hex").toUpperCase()}`;
+    };
+    const lines = [rec(0, 4, Buffer.from([0x00, 0x02]))];
+    for (let o = 0; o < hexImg.length; o += 16) lines.push(rec(0x6000 + o, 0, hexImg.subarray(o, o + 16)));
+    lines.push(rec(0, 1, Buffer.alloc(0)));
+    assert.strictEqual(find(convertIntelHexToBin(bytes(Buffer.from(lines.join("\r\n"), "latin1")))), "rak3401", "HEX synthétique");
+
+    // Artefacts réels, quand les builds sont là (pio run -e <env>) : c'est la
+    // preuve de bout en bout, firmware compilé → conversion de l'outil → marqueur.
+    const build = path.join(__dirname, "..", "..", ".pio", "build");
+    const real = [
+      ["heltec_v4_repeater_lora_ota/firmware.bin", (b) => b, "heltec_v4"],
+      ["waveshare_rp2040_lora_repeater/firmware.uf2", convertUf2ToBin, "waveshare_rp2040_lora"],
+      ["RAK_3401_repeater_lora_ota/firmware.hex", convertIntelHexToBin, "rak3401"],
+      ["RAK_3401_repeater_lora_ota/firmware.zip", extractDfuZipImage, "rak3401"],
+      ["Heltec_v3_repeater/firmware.bin", (b) => b, null],   // sans OTA LoRa : pas de marqueur
+    ];
+    for (const [rel, convert, want] of real) {
+      const file = path.join(build, rel);
+      if (!fs.existsSync(file)) {
+        console.log(`  (artefact absent, non vérifié : ${rel})`);
+        continue;
+      }
+      const bin = await convert(bytes(fs.readFileSync(file)));
+      assert.strictEqual(find(bin), want, rel);
+      console.log(`  ${rel} → ${bin.length} octets, marqueur ${want ? `« ${want} »` : "absent (attendu)"}`);
+    }
+  }
 
   console.log("web_ota_otg parsers / md5 / board marker / pending restore: OK");
 })().catch((e) => {
