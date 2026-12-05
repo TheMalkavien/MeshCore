@@ -181,6 +181,12 @@ public:
     return ota.handleBinaryCommand(opcode, payload, payload_len, reply);
   }
   bool isOTASessionActive() const override { return ota.isSleepInhibited(); }
+  // Housekeeping for the OTA controller, run from the firmware's main loop: a
+  // session whose client went away is dropped here, which gives back the staging
+  // buffer and the gzip inflater (~60 KiB) without waiting for the next OTA
+  // command. A variant that overrides loop() itself has to call tickOTA() too.
+  void tickOTA() { ota.tick(); }
+  void loop() override { tickOTA(); }
 #endif
 
   void setInhibitSleep(bool inhibit) {
