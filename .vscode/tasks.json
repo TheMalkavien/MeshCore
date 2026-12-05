@@ -19,7 +19,7 @@
   "tasks": [
     {
       "label": "Stack: check (read-only)",
-      "detail": "How far behind upstream, and would the 7 branches still merge cleanly. Touches nothing.",
+      "detail": "How far behind upstream, and would the 9 source branches still merge cleanly. Touches nothing.",
       "type": "shell",
       "command": "./tools/restack.sh check",
       "problemMatcher": []
@@ -40,26 +40,33 @@
     },
     {
       "label": "Stack: build integration",
+      // Same environments as the build-integration matrix in
+      // .github/workflows/stack-check.yml and INTEGRATION_ENVS in tools/pio_stack_tasks.py.
       "detail": "The only thing that proves a merge is sound - rerere replays wrong resolutions just as happily as right ones.",
       "type": "shell",
-      "command": "\"$USERPROFILE/.platformio/penv/Scripts/pio.exe\" run -e waveshare_rp2040_lora_repeater -e waveshare_rp2040_lora_repeater_lowpower -e waveshare_rp2040_lora_repeater_ota_esp32 -e Heltec_v3_repeater -e Heltec_v3_companion_radio_usb",
+      "command": "\"$USERPROFILE/.platformio/penv/Scripts/pio.exe\" run -e waveshare_rp2040_lora_repeater -e waveshare_rp2040_lora_repeater_lowpower -e waveshare_rp2040_lora_repeater_ota_esp32 -e Heltec_v3_repeater -e Heltec_v3_companion_radio_usb -e RAK_WisMesh_Tag_companion_radio_ble -e t1000e_companion_radio_ble",
       "group": "build",
       "problemMatcher": "$gcc"
     },
     {
       "label": "Stack: push to origin",
-      "detail": "Force-pushes the seven branches and patch_public. Asks first, and cannot tell whether you built - if you did not, say no.",
+      "detail": "Force-pushes the 9 source branches and patch_public. Asks first, and cannot tell whether you built - if you did not, say no.",
       "type": "shell",
       "command": "./tools/restack.sh push",
       "problemMatcher": []
     },
     {
       "label": "Stack: update from upstream (full)",
-      "detail": "check, rebase, regenerate, build. Stops at the first failure.",
-      "type": "shell",
-      "command": "./tools/restack.sh all",
+      // What 'restack.sh all' does (rebase, then integrate), followed by the build.
+      // dependsOn runs BEFORE a task's own command, so the build has to be the last
+      // dependency: as the command's dependency it compiled the tree about to be replaced.
+      "detail": "rebase, regenerate, then build the result. Stops at the first failure. Never pushes.",
       "dependsOrder": "sequence",
-      "dependsOn": ["Stack: build integration"],
+      "dependsOn": [
+        "Stack: rebase onto upstream",
+        "Stack: regenerate patch_public",
+        "Stack: build integration"
+      ],
       "problemMatcher": []
     },
     {
