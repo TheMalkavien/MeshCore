@@ -109,9 +109,9 @@ uint32_t MyMesh::nextAppWake(uint32_t now) const {
   uint32_t best = 0;
   (void)now;
 
-  if (pending_ping.session_active) {
-    uint32_t t = pending_ping.active ? pending_ping.expiry_at : pending_ping.next_at;
-    if (t != 0) best = t;
+  if (pending_ping.session_active && (pending_ping.active || pending_ping.next_pending)) {
+    best = pending_ping.active ? pending_ping.expiry_at : pending_ping.next_at;
+    if (best == 0) best = 1;   // 0 is this hook's "nothing pending", and a deadline can land on it
   }
 
   return best;
@@ -200,7 +200,7 @@ bool MyMesh::startPingSession(const mesh::Identity& target, uint16_t count, bool
   pending_ping.count = count;
   pending_ping.seq = 0;
   pending_ping.recv = 0;
-  pending_ping.next_at = 0;
+  pending_ping.next_pending = false;
   pending_ping.rtt_sum = pending_ping.rtt_min = pending_ping.rtt_max = 0;
   pending_ping.lsnr_sum = 0; pending_ping.lsnr_min = pending_ping.lsnr_max = 0;
   pending_ping.rsnr_sum = 0; pending_ping.rsnr_min = pending_ping.rsnr_max = 0;
@@ -233,7 +233,7 @@ bool MyMesh::firePing(char* error_reply) {
   pending_ping.success = false;
   pending_ping.started_at = millis();
   pending_ping.expiry_at = futureMillis(PING_TIMEOUT_MILLIS);
-  pending_ping.next_at = 0;
+  pending_ping.next_pending = false;
   pending_ping.remote_snr = 0;
   pending_ping.local_snr = 0;
 
@@ -389,6 +389,7 @@ void MyMesh::completePingAndAdvance() {
 
   if (pending_ping.seq < pending_ping.count) {
     pending_ping.next_at = futureMillis(PING_INTERVAL_MILLIS);  // pace the next ping
+    pending_ping.next_pending = true;
   } else {
     // a single local ping keeps its legacy one-line reply
     if (pending_ping.reply_remote || pending_ping.count > 1) sendPingLine(true);  // global summary
@@ -410,7 +411,7 @@ void MyMesh::endPingSession() {
   pending_ping.session_active = false;
   pending_ping.active = false;
   pending_ping.reply_remote = false;
-  pending_ping.next_at = 0;
+  pending_ping.next_pending = false;
   pending_ping.cli_prefix[0] = 0;
 }
 
@@ -1843,10 +1844,11 @@ void MyMesh::loop() {
         pending_ping.active = false;
         completePingAndAdvance();
       }
-    } else if (pending_ping.next_at && millisHasNowPassed(pending_ping.next_at)) {  // time to fire the next ping
-      pending_ping.next_at = 0;
+    } else if (pending_ping.next_pending && millisHasNowPassed(pending_ping.next_at)) {  // time to fire the next ping
+      pending_ping.next_pending = false;
       if (!firePing(NULL)) {  // packet pool momentarily empty: retry after the pacing gap
         pending_ping.next_at = futureMillis(PING_INTERVAL_MILLIS);
+        pending_ping.next_pending = true;
       }
     }
   }
