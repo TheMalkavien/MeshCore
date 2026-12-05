@@ -189,6 +189,7 @@ bool MyMesh::startPingSession(const mesh::Identity& target, uint16_t count, bool
 
   pending_ping.session_active = true;
   pending_ping.reply_remote = reply_remote;
+  pending_ping.local_out = _local_reply_sink;
   pending_ping.target = target;
   pending_ping.requester = active_cli_client ? active_cli_client->id : self_id;
   pending_ping.requester_path_hash_size = active_cli_path_hash_size > 0 ? active_cli_path_hash_size : PATH_HASH_SIZE;
@@ -320,15 +321,28 @@ void MyMesh::formatPingSummary(char* out) const {
   }
 }
 
-// Sends one CLI-data datagram to the remote requester (a per-ping line or the summary).
-void MyMesh::sendRemotePingLine(bool summary) {
-  auto client = acl.getClient(pending_ping.requester.pub_key, PUB_KEY_SIZE);
-  if (client == NULL) {
-    endPingSession();
-    return;
+// Writes one line of an async reply to the local console the command came from.
+void MyMesh::writeLocalReply(void (*sink)(const char* reply), const char* line) {
+  if (sink) {
+    sink(line);
+  } else {
+    Serial.print("  -> "); Serial.println(line);   // same framing as the serial CLI in main.cpp
+  }
+}
+
+// Reports a per-ping line or the summary to whoever started the session: the local
+// console, or the remote requester (one CLI-data datagram).
+void MyMesh::sendPingLine(bool summary) {
+  ClientInfo* client = NULL;
+  if (pending_ping.reply_remote) {
+    client = acl.getClient(pending_ping.requester.pub_key, PUB_KEY_SIZE);
+    if (client == NULL) {
+      endPingSession();
+      return;
+    }
   }
 
-  uint8_t temp[166];
+  uint8_t temp[5 + CommonCLI::MAX_CMD_PREFIX_LEN + 161];
   char* reply = (char*)&temp[5];
   reply[0] = 0;
   if (pending_ping.cli_prefix[0]) {
@@ -339,6 +353,11 @@ void MyMesh::sendRemotePingLine(bool summary) {
     formatPingSummary(reply);
   } else {
     formatPingLine(reply);
+  }
+
+  if (!pending_ping.reply_remote) {
+    writeLocalReply(pending_ping.local_out, (char*)&temp[5]);
+    return;
   }
 
   int text_len = strlen((char*)&temp[5]);
@@ -356,17 +375,29 @@ void MyMesh::sendRemotePingLine(bool summary) {
   }
 }
 
-// Drives a remote (async) session forward after one ping completes (success or timeout).
+// Drives a session forward after one ping completes (success or timeout).
 void MyMesh::completePingAndAdvance() {
   accumulatePingStats();
-  sendRemotePingLine(false);   // independent per-ping result
+  sendPingLine(false);   // independent per-ping result
+  if (!pending_ping.session_active) return;  // requester is gone
 
   if (pending_ping.seq < pending_ping.count) {
     pending_ping.next_at = futureMillis(PING_INTERVAL_MILLIS);  // pace the next ping
   } else {
-    sendRemotePingLine(true);  // global summary
+    // a single local ping keeps its legacy one-line reply
+    if (pending_ping.reply_remote || pending_ping.count > 1) sendPingLine(true);  // global summary
     endPingSession();
   }
+}
+
+// Cancels the session in progress, summarising what completed so far to its owner.
+void MyMesh::stopPingSession() {
+  if (pending_ping.active) {   // the ping still in flight was neither answered nor lost
+    pending_ping.active = false;
+    pending_ping.seq--;
+  }
+  if (pending_ping.reply_remote || pending_ping.count > 1) sendPingLine(true);
+  endPingSession();
 }
 
 void MyMesh::endPingSession() {
@@ -375,50 +406,6 @@ void MyMesh::endPingSession() {
   pending_ping.reply_remote = false;
   pending_ping.next_at = 0;
   pending_ping.cli_prefix[0] = 0;
-}
-
-// Local serial driver: blocks, printing each ping as it completes, and returns the summary in `reply`.
-void MyMesh::runLocalPingSession(char* reply) {
-  char line[120];
-  for (;;) {
-    // wait for the current in-flight ping to resolve or time out
-    while (pending_ping.active && !millisHasNowPassed(pending_ping.expiry_at)) {
-      loop();
-      delay(1);
-    }
-    if (pending_ping.active) {  // timed out (no trace response arrived)
-      pending_ping.success = false;
-      pending_ping.active = false;
-    }
-    accumulatePingStats();
-
-    if (pending_ping.count > 1) {  // print each ping independently; single ping keeps legacy single-line reply
-      formatPingLine(line);
-      Serial.print("  -> "); Serial.println(line);
-    }
-
-    if (pending_ping.seq >= pending_ping.count) break;
-
-    // pace the next ping (keep servicing the mesh while we wait)
-    unsigned long fire_at = futureMillis(PING_INTERVAL_MILLIS);
-    while (!millisHasNowPassed(fire_at)) {
-      loop();
-      delay(1);
-    }
-
-    char err[40];
-    if (!firePing(err)) {  // packet pool momentarily empty: stop and summarise what we have
-      Serial.print("  -> "); Serial.println(err);
-      break;
-    }
-  }
-
-  if (pending_ping.count > 1) {
-    formatPingSummary(reply);
-  } else {
-    formatPingLine(reply);  // legacy single-ping reply
-  }
-  endPingSession();
 }
 
 uint8_t MyMesh::handleLoginReq(const mesh::Identity& sender, const uint8_t* secret, uint32_t sender_timestamp, const uint8_t* data, bool is_flood) {
@@ -1113,10 +1100,7 @@ void MyMesh::onTraceRecv(mesh::Packet* packet, uint32_t tag, uint32_t auth_code,
   pending_ping.last_rtt = millis() - pending_ping.started_at;
   pending_ping.active = false;  // this in-flight ping is resolved
 
-  if (pending_ping.reply_remote) {
-    completePingAndAdvance();   // remote: accumulate, reply, fire next or summarise
-  }
-  // local: runLocalPingSession() drives the session forward
+  completePingAndAdvance();   // accumulate, report, schedule the next ping or summarise
 }
 
 static bool isShare(const mesh::Packet *packet) {
@@ -1377,6 +1361,7 @@ MyMesh::MyMesh(mesh::MainBoard &board, mesh::Radio &radio, mesh::MillisecondCloc
   active_cli_client = NULL;
   active_cli_path_hash_size = PATH_HASH_SIZE;
   memset(&pending_ping, 0, sizeof(pending_ping));
+  _local_reply_sink = NULL;
   recv_pkt_region = NULL;
 
 #if MAX_NEIGHBOURS
@@ -1786,8 +1771,8 @@ void MyMesh::handleCommand(uint32_t sender_timestamp, char *command, char *reply
       sendNodeDiscoverReq();
       strcpy(reply, "OK - Discover sent");
     }
-  } else if (memcmp(command, "ping ", 5) == 0) {
-    char* arg = command + 5;
+  } else if (strcmp(command, "ping") == 0 || memcmp(command, "ping ", 5) == 0) {
+    char* arg = command + 4;
     while (*arg == ' ') arg++;
     // optional 2nd argument: number of pings to send
     int count = 1;
@@ -1801,14 +1786,23 @@ void MyMesh::handleCommand(uint32_t sender_timestamp, char *command, char *reply
     if (count < 1) count = 1;
     if (count > PING_MAX_COUNT) count = PING_MAX_COUNT;
 
-    mesh::Identity target;
-    bool reply_remote = sender_timestamp != 0 && active_cli_client != NULL;
-    if (resolvePingTarget(arg, target, reply) &&
-        startPingSession(target, (uint16_t)count, reply_remote, cli_prefix, reply)) {
-      if (reply_remote) {
-        reply_start[0] = 0;          // results are sent asynchronously (per-ping lines + summary)
+    if (*arg == 0) {
+      strcpy(reply, "Usage: ping <pubkey|prefix> [count] | ping stop");
+    } else if (strcmp(arg, "stop") == 0 || strcmp(arg, "cancel") == 0) {
+      if (pending_ping.session_active) {
+        stopPingSession();   // local or remote session alike
+        strcpy(reply, "OK - ping stopped");
       } else {
-        runLocalPingSession(reply);  // blocks, prints each ping, returns the summary
+        strcpy(reply, "Err - no ping in progress");
+      }
+    } else {
+      mesh::Identity target;
+      bool reply_remote = sender_timestamp != 0 && active_cli_client != NULL;
+      if (resolvePingTarget(arg, target, reply) &&
+          startPingSession(target, (uint16_t)count, reply_remote, cli_prefix, reply)) {
+        // never blocks: per-ping lines and the summary follow asynchronously from loop(),
+        // to the local console or to the remote requester
+        reply_start[0] = 0;
       }
     }
   } else{
@@ -1823,8 +1817,8 @@ void MyMesh::loop() {
 
   mesh::Mesh::loop();
 
-  // drive an in-progress remote (async) ping session
-  if (pending_ping.session_active && pending_ping.reply_remote) {
+  // drive an in-progress ping session (local or remote, both asynchronous)
+  if (pending_ping.session_active) {
     if (pending_ping.active) {
       if (millisHasNowPassed(pending_ping.expiry_at)) {  // current ping timed out
         pending_ping.success = false;

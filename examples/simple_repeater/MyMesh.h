@@ -70,7 +70,8 @@ struct NeighbourInfo {
 struct PendingPing {
   // --- multi-ping session state (a run of 1..count pings) ---
   bool session_active;       // a ping session is in progress
-  bool reply_remote;         // results go to a remote admin client (async) vs local serial (blocking)
+  bool reply_remote;         // results go to a remote admin client vs the local console (both async)
+  void (*local_out)(const char* reply);  // local console the session was started from (NULL = Serial)
   mesh::Identity target;
   mesh::Identity requester;
   uint8_t requester_path_hash_size;
@@ -145,6 +146,8 @@ class MyMesh : public mesh::Mesh, public CommonCLICallbacks {
   // asynchronously (eg. 'ping') knows who to send its later datagrams to.
   ClientInfo* active_cli_client;
   uint8_t active_cli_path_hash_size;
+  // Where async replies to a LOCAL command are written. NULL = the serial console.
+  void (*_local_reply_sink)(const char* reply);
 #if defined(WITH_RS232_BRIDGE)
   RS232Bridge bridge;
 #elif defined(WITH_ESPNOW_BRIDGE)
@@ -157,9 +160,10 @@ class MyMesh : public mesh::Mesh, public CommonCLICallbacks {
   bool firePing(char* error_reply);
   void accumulatePingStats();
   void completePingAndAdvance();
-  void sendRemotePingLine(bool summary);
+  void sendPingLine(bool summary);
+  void stopPingSession();
   void endPingSession();
-  void runLocalPingSession(char* reply);
+  void writeLocalReply(void (*sink)(const char* reply), const char* line);
   void formatPingLine(char* out) const;
   void formatPingSummary(char* out) const;
   uint8_t handleLoginReq(const mesh::Identity& sender, const uint8_t* secret, uint32_t sender_timestamp, const uint8_t* data, bool is_flood);
@@ -308,6 +312,10 @@ public:
 
   // To check if there is pending work
   bool hasPendingWork() const;
+
+  // Selects the local console (other than Serial) that the next handleCommand() comes
+  // from, so a command replying asynchronously (eg. 'ping') writes back to it. NULL = Serial.
+  void setLocalReplySink(void (*sink)(const char* reply)) { _local_reply_sink = sink; }
 
   bool setRxBoostedGain(bool enable) override;
 
