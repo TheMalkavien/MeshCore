@@ -332,8 +332,13 @@ void Dispatcher::checkSend() {
     // Two very different conditions arrive here. Mid-packet means a valid header was seen and
     // the radio is demodulating a real packet: transmitting aborts that receive and destroys a
     // packet we may have been about to relay, so it gets the long, airtime-derived deadline.
-    // Anything else - a preamble detect that never produced a header, RSSI over the noise
-    // floor, a hardware CAD hit - may be noise, and gets a short one.
+    // A preamble detect that never produced a header is the one case that gets a short one.
+    //
+    // RSSI over the noise floor (int.thresh) and a hardware CAD hit are NOT in that second
+    // group, although the radio reports them as 'not mid-packet' too. A CAD hit is real LoRa,
+    // and after the scan the receiver restarts in the middle of that packet, so it never sees
+    // the header: the radio cannot tell this from an idle channel, and the short deadline
+    // would force a transmit a few hundred ms into a neighbour's multi-second packet.
     if (cad_busy_start == 0) {
       cad_busy_start = _ms->getMillis();   // record when CAD busy state started
       cad_retry_shift = 0;
@@ -346,7 +351,14 @@ void Dispatcher::checkSend() {
     // force a transmit over whatever arrived next. Sticky rather than restarting the clock,
     // because restarting it would let alternating preamble/header states defer forever - and
     // the point of the deadline is that the node always eventually transmits.
-    if (_radio->isMidPacket()) cad_busy_mid_packet = true;
+    //
+    // The radio interface does not say which detector raised the busy state, only whether a
+    // header was seen. So the short deadline is kept for the one configuration where 'busy
+    // without a header' can only be a bare preamble: both side detectors off. With either of
+    // them on the cause is ambiguous, and ambiguous is treated as a real packet.
+    if (_radio->isMidPacket() || getCADEnabled() || getInterferenceThreshold() != 0) {
+      cad_busy_mid_packet = true;
+    }
 
     unsigned long busy_for = _ms->getMillis() - cad_busy_start;
     unsigned long limit = cad_busy_mid_packet ? getCADFailMaxDuration()

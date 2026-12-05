@@ -81,11 +81,12 @@ public:
    *         valid LoRa header, ie. a real packet is being demodulated right now.
    *
    * Only meaningful immediately after isReceiving() returned true; implementations latch it
-   * there rather than re-reading the radio. A busy state that is NOT mid-packet - a bare
-   * preamble detect that never produced a header, RSSI above the noise floor, a hardware CAD
-   * hit - may well be noise, and the dispatcher may transmit through it after a short
-   * deadline. Mid-packet must not be interrupted: transmitting aborts the receive and
-   * destroys the very packet we were about to relay.
+   * there rather than re-reading the radio. A busy state that is NOT mid-packet is a bare
+   * preamble detect that never produced a header, RSSI above the noise floor, or a hardware
+   * CAD hit. Only the first may be transmitted through after a short deadline; the dispatcher
+   * treats the other two as a real packet whenever those detectors are enabled, since this
+   * call cannot tell them apart. Mid-packet must not be interrupted: transmitting aborts the
+   * receive and destroys the very packet we were about to relay.
    *
    * The default is the conservative answer, ie. the pre-existing behaviour of never forcing
    * a transmit early. Radios that can tell the two apart override it.
@@ -157,7 +158,7 @@ class Dispatcher {
   unsigned long next_tx_time;
   unsigned long cad_busy_start;
   unsigned long cad_force_jitter;    // per-episode random offset applied to the force deadline
-  bool     cad_busy_mid_packet;      // a valid header was seen at some point in this busy episode
+  bool     cad_busy_mid_packet;      // this busy episode is (or may be) a real packet: long deadline
   uint8_t  cad_retry_shift;          // exponential backoff step within the current busy episode
   uint8_t  tx_start_fail_streak;     // consecutive startSendRaw() failures
   uint32_t n_tx_start_fails;         // startSendRaw() failures since boot (or last resetStats)
@@ -230,12 +231,15 @@ protected:
   virtual uint32_t getCADFailMaxDuration() const;
 
   /**
-   * \brief  Same, for a busy channel that is NOT mid-packet - a preamble detect that never
-   *         produced a header, RSSI above the noise floor, or a hardware CAD hit.
+   * \brief  Same, for a busy channel that is only a preamble detect that never produced a
+   *         header.
    *
-   * Any of those can be noise, and holding a transmit for seconds on noise is how a node
-   * stalls on an otherwise usable channel. Bounded above by getCADFailMaxDuration() so a
-   * subclass that shortens that one (during an OTA session, say) shortens this one with it.
+   * That can be noise, and holding a transmit for seconds on noise is how a node stalls on
+   * an otherwise usable channel. It is NOT applied when the busy state may come from RSSI
+   * above the noise floor or a hardware CAD hit (getInterferenceThreshold() != 0 or
+   * getCADEnabled()): those hide a real packet whose header the receiver missed, and get
+   * getCADFailMaxDuration(). Bounded above by getCADFailMaxDuration() so a subclass that
+   * shortens that one (during an OTA session, say) shortens this one with it.
   */
   virtual uint32_t getChannelBusyMaxDuration() const;
 
