@@ -25,14 +25,22 @@ measurements were performed for this port.
   the tracker. Both radio families use MC_TCXO_DELAY_US=1600 by default in the
   RXPS branches; a board can override this startup margin at build time.
 
-Preamble 16 is deliberately compatible with peers that transmit short preambles.
-Only select preamble 32 after checking the transmitting peers. Levels 9 and 10
-are unguarded profiles and are never selected by default.
+Preamble 16 is deliberately compatible with peers that transmit short preambles,
+which is every stock node at any SF. It is the profile of every form of the
+command that does not say otherwise: the named presets, `set rxps <n>` and
+`set rxps level <n>`. The 32-symbol profile sleeps through up to ~24 symbols and
+makes the node close to deaf to 16-symbol senders, so it is only taken on an
+explicit `preamble 32` (`set rxps level 6 preamble 32`, `set rxps max preamble 32`),
+after checking the transmitting peers. A configuration saved by an older build
+with a level and no preamble (it then followed the SF: 32 symbols at SF<=8) is
+read back as the 16-symbol profile. Levels 9 and 10 are unguarded profiles and
+are never selected by default.
 
 ## Controls and diagnostics
 
-The integration's companions accept `get rxps`, `set rxps balanced`,
-`set rxps level 6 preamble 16`, and `set rxps off` through their existing CLI.
+The integration's companions accept `get rxps` and
+`set rxps off|on|conservative|balanced|max|overdrive|riskyWorkingMax|level <1-10> [preamble <16|32>]|<rx_us> <sleep_us>`
+through their existing CLI (`on` is `conservative`; `set rxps <n>` is `level <n>`).
 Preferences are serialized with the existing JSON format; legacy binary offsets
 are unchanged. `get rxps` reports desired/effective mode, errors and arm failures.
 

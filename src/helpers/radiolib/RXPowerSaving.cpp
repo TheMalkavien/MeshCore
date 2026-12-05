@@ -33,6 +33,8 @@ bool isValidRxPowerSavingPeriod(uint32_t us) {
   return us >= RX_POWERSAVING_MIN_PERIOD_US && us <= RX_POWERSAVING_MAX_PERIOD_US;
 }
 
+// Preamble this firmware transmits at a given SF. Informational only: the RXPS
+// profile is never derived from it, because other senders use 16 symbols.
 uint8_t rxPowerSavingPreambleForSF(uint8_t sf) {
   return sf <= 8 ? 32 : 16;
 }
@@ -193,7 +195,10 @@ bool recalcRxPowerSavingFromLevel(uint8_t level, uint8_t sf, float bw, uint8_t p
                                   uint32_t* rx_us, uint32_t* sleep_us,
                                   float capture_cost_symbols, uint32_t transition_us) {
   if (level < 1 || level > RX_POWERSAVING_RISKY_WORKING_MAX_LEVEL) return false;
-  if (preamble == 0) preamble = rxPowerSavingPreambleForSF(sf);
+  // 0 is what older builds stored for "follow the SF". That picked the 32-symbol
+  // profile at SF<=8 without anyone asking for it; treat it as the 16-symbol
+  // profile, which every sender satisfies.
+  if (preamble == 0) preamble = RX_POWERSAVING_PROFILE_PREAMBLE;
 
   uint32_t calculated_rx_us = 0;
   uint32_t calculated_sleep_us = 0;
@@ -218,6 +223,12 @@ void normalizeRxPowerSavingConfig(RxPowerSavingConfig* config, uint8_t sf, float
     config->level = RX_POWERSAVING_BALANCED_LEVEL;
   }
   if (config->preamble != 0 && config->preamble != 16 && config->preamble != 32) {
+    config->preamble = RX_POWERSAVING_PROFILE_PREAMBLE;
+  }
+  // 0 means "no profile" and belongs to raw periods (level 0). Older builds also
+  // stored it with a level, for "follow the SF"; make that the 16-symbol profile
+  // explicitly so `get rxps` reports what is really applied.
+  if (config->level != 0 && config->preamble == 0) {
     config->preamble = RX_POWERSAVING_PROFILE_PREAMBLE;
   }
   ensureRxPowerSavingDefaults(&config->rx_us, &config->sleep_us);

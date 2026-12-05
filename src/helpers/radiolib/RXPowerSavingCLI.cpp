@@ -13,6 +13,11 @@ static const char* rxPowerSavingLevelTag(uint8_t level) {
   return "";
 }
 
+// The sender preamble is 16 symbols unless `preamble 32` is given.
+static const char RXPS_USAGE[] =
+    "ERROR: use off|on|conservative|balanced|max|overdrive|riskyWorkingMax"
+    "|level <1-10> [preamble <16|32>]|<rx_us> <sleep_us>";
+
 static bool parseRxPowerSavingUint32(const char* value, uint32_t* parsed) {
   if (parsed == nullptr || !isRxPowerSavingNumeric(value)) return false;
 
@@ -33,9 +38,13 @@ bool RXPowerSavingCLI::set(const char* value, uint8_t sf, float bw,
 
   RxPowerSavingConfig proposed = *config;
   uint8_t level = 0;
-  uint8_t preamble = rxPowerSavingPreambleForSF(sf);
+  // Every form assumes the worst case a mixed network can present - a sender
+  // using a 16-symbol preamble, which is what stock firmware transmits at any
+  // SF - unless the user states `preamble 32`. Following the SF instead
+  // (32 symbols at SF<=8) lets the node sleep through up to ~24 symbols and
+  // makes it close to deaf to every 16-symbol sender.
+  uint8_t preamble = RX_POWERSAVING_PROFILE_PREAMBLE;
   bool level_requested = false;
-  bool preamble_overridden = false;
 
   ensureRxPowerSavingDefaults(&proposed.rx_us, &proposed.sleep_us);
 
@@ -44,46 +53,33 @@ bool RXPowerSavingCLI::set(const char* value, uint8_t sf, float bw,
   } else if (strcmp(value, "on") == 0 || strcmp(value, "conservative") == 0) {
     proposed.enabled = 1;
     level = RX_POWERSAVING_CONSERVATIVE_LEVEL;
-    preamble = RX_POWERSAVING_PROFILE_PREAMBLE;
     level_requested = true;
-    preamble_overridden = true;
   } else if (strcmp(value, "max") == 0) {
-    // Top of the guarded scale. Like every named preset it assumes the worst
-    // case a mixed network can present - a sender using a 16-symbol preamble -
-    // so at SF<=8 it is markedly less economical than `level 10`, which follows
-    // the SF and picks the 32-symbol profile. `max preamble 32` gets that back.
+    // Top of the guarded scale. With the 16-symbol default it is markedly less
+    // economical at SF<=8 than the 32-symbol profile; `max preamble 32` gets
+    // that back when every sender is known to use the long preamble.
     proposed.enabled = 1;
     level = RX_POWERSAVING_MAX_LEVEL;
-    preamble = RX_POWERSAVING_PROFILE_PREAMBLE;
     level_requested = true;
-    preamble_overridden = true;
   } else if (strcmp(value, "overdrive") == 0) {
     // One step past the guarded scale: measured lossless, outside the
-    // datasheet's timer condition. Same worst-case preamble as the presets above.
+    // datasheet's timer condition.
     proposed.enabled = 1;
     level = RX_POWERSAVING_OVERDRIVE_LEVEL;
-    preamble = RX_POWERSAVING_PROFILE_PREAMBLE;
     level_requested = true;
-    preamble_overridden = true;
   } else if (strcmp(value, "riskyWorkingMax") == 0) {
-    // This one is not lossless, so the risk is explicit in its name. Same
-    // worst-case preamble as the presets above.
+    // This one is not lossless, so the risk is explicit in its name.
     proposed.enabled = 1;
     level = RX_POWERSAVING_RISKY_WORKING_MAX_LEVEL;
-    preamble = RX_POWERSAVING_PROFILE_PREAMBLE;
     level_requested = true;
-    preamble_overridden = true;
   } else if (strcmp(value, "balanced") == 0) {
     proposed.enabled = 1;
     level = RX_POWERSAVING_BALANCED_LEVEL;
-    preamble = RX_POWERSAVING_PROFILE_PREAMBLE;
     level_requested = true;
-    preamble_overridden = true;
   } else {
     char input[128];
     if (strlen(value) >= sizeof(input)) {
-      snprintf(reply, reply_size,
-               "ERROR: use off|on|conservative|balanced|max|overdrive|riskyWorkingMax|level <1-10>|<rx_us> <sleep_us>");
+      snprintf(reply, reply_size, "%s", RXPS_USAGE);
       return false;
     }
     strcpy(input, value);
@@ -114,7 +110,6 @@ bool RXPowerSavingCLI::set(const char* value, uint8_t sf, float bw,
                                                  : RX_POWERSAVING_RISKY_WORKING_MAX_LEVEL;
       preamble = (uint8_t)first;
       level_requested = true;
-      preamble_overridden = true;
       proposed.enabled = 1;
     } else if (count == 2 && strcmp(parts[0], "level") == 0 &&
                parseRxPowerSavingUint32(parts[1], &first)) {
@@ -139,7 +134,6 @@ bool RXPowerSavingCLI::set(const char* value, uint8_t sf, float bw,
       level = (uint8_t)first;
       preamble = (uint8_t)second;
       level_requested = true;
-      preamble_overridden = true;
       proposed.enabled = 1;
     } else if (count == 2 && parseRxPowerSavingUint32(parts[0], &first) &&
                parseRxPowerSavingUint32(parts[1], &second)) {
@@ -147,8 +141,7 @@ bool RXPowerSavingCLI::set(const char* value, uint8_t sf, float bw,
       proposed.sleep_us = second;
       proposed.enabled = 1;
     } else {
-      snprintf(reply, reply_size,
-               "ERROR: use off|on|conservative|balanced|max|overdrive|riskyWorkingMax|level <1-10>|<rx_us> <sleep_us>");
+      snprintf(reply, reply_size, "%s", RXPS_USAGE);
       return false;
     }
   }
@@ -185,7 +178,7 @@ bool RXPowerSavingCLI::set(const char* value, uint8_t sf, float bw,
 
   if (level_requested) {
     proposed.level = level;
-    proposed.preamble = preamble_overridden ? preamble : 0;
+    proposed.preamble = preamble;   // always stored, so the profile never depends on the SF
   } else if (strcmp(value, "off") != 0) {
     proposed.level = 0;
     proposed.preamble = 0;
@@ -216,7 +209,7 @@ void RXPowerSavingCLI::get(const RxPowerSavingConfig* config,
   margin[0] = 0;
   if (config->level >= 1 && config->level <= RX_POWERSAVING_GUARDED_LEVELS &&
       sf >= 5 && sf <= 12 && bw > 0.0f) {
-    const uint8_t preamble = config->preamble ? config->preamble : rxPowerSavingPreambleForSF(sf);
+    const uint8_t preamble = config->preamble ? config->preamble : RX_POWERSAVING_PROFILE_PREAMBLE;
     const float symbol_us = (1000.0f * (float)(1UL << sf)) / bw;
     const float effective = (float)preamble - (float)config->sleep_us / symbol_us;
     // No %f on this platform's printf, and rounding the whole and fractional
