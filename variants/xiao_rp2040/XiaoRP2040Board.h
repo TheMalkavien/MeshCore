@@ -67,4 +67,9 @@ public:
     return ota.handleBinaryCommand(opcode, payload, payload_len, reply);
   }
   bool isOTASessionActive() const override { return ota.isSleepInhibited(); }
+  // LittleFS is mounted by setup() after begin(), hence the boot-complete hook:
+  // reclaims the image a finished or interrupted update left on the filesystem.
+  void onBootComplete() override { ota.cleanupAfterBoot(); }
+  // Expires an abandoned OTA session without waiting for the next OTA command.
+  void loop() override { ota.tick(); }
 };

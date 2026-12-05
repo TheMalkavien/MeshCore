@@ -23,6 +23,15 @@ public:
   bool handleBinaryCommand(uint8_t opcode, const uint8_t *payload, size_t payload_len, char reply[]);
   bool isSleepInhibited() const;
 
+  // Cheap enough for every loop(): drops a session whose client went away (stage
+  // buffer, Updater, partial image) without waiting for the next OTA command.
+  void tick();
+
+  // Call once at boot, after LittleFS is mounted: removes the image a finished
+  // or interrupted update left behind, unless an OTA command is still armed.
+  // Does nothing when the filesystem is not mounted.
+  void cleanupAfterBoot();
+
 private:
   struct StageRange {
     uint16_t start;
@@ -40,7 +49,13 @@ private:
   uint16_t _ack_every_chunks;
   uint16_t _chunks_since_ack;
   uint32_t _last_activity_millis;
-  uint32_t _awaiting_reboot_since;  // image staged, waiting for the reboot command (0 = no)
+  bool _staged;                     // image verified and OTA command armed: only a reboot is missing
+  // The grace flag is one-shot, cleared from the const isSleepInhibited(): a bare
+  // timestamp would read as 'just staged' again each time millis() wraps (49.7 days).
+  mutable bool _reboot_grace;       // holding the active profile for the reboot command
+  uint32_t _awaiting_reboot_since;  // when the image was staged (valid while _reboot_grace)
+  bool _begin_has_md5;              // parameters of the accepted 'begin', to recognise its repeat
+  char _begin_md5[33];
   uint8_t *_stage;
   size_t _stage_size;
   size_t _stage_base;
@@ -65,6 +80,8 @@ private:
   void buildStatus(char reply[], uint8_t bitmap_chunk);
   bool checkImageVectors(char reply[]);
   void abortUpdate();
+  void discardUpdate();
+  bool rebootGraceActive() const;
   bool sessionExpired() const;
   void expireIfIdle();
   void clearState();

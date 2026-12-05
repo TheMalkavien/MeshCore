@@ -111,6 +111,11 @@ public:
   bool handleOTACommand(const char *command, char reply[]) override;
   bool handleOTABinaryCommand(uint8_t opcode, const uint8_t *payload, size_t payload_len, char reply[]) override;
   bool isOTASessionActive() const override { return ota.isSleepInhibited(); }
+  // LittleFS is mounted by setup() after begin(), hence the boot-complete hook:
+  // reclaims the image a finished or interrupted update left on the filesystem.
+  void onBootComplete() override { ota.cleanupAfterBoot(); }
+  // Expires an abandoned OTA session without waiting for the next OTA command.
+  void loop() override { ota.tick(); }
 
 protected:
   RP2040OTAController ota;
