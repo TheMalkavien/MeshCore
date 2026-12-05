@@ -35,8 +35,12 @@ static bool isUsbOffCommand(const char *cmd) {
 }
 
 // For power saving
+#if defined(RP2040_PLATFORM)
 static unsigned long lastActive = 0;        // last time there was work to do
 static unsigned long nextSleepinSecs = 60;  // first low-power entry is 1 minute after boot
+#else
+unsigned long POWERSAVING_FIRSTSLEEP_SECS = 120; // The first sleep (if enabled) from boot
+#endif
 
 #if defined(PIN_USER_BTN) && defined(_SEEED_SENSECAP_SOLAR_H_)
 static unsigned long userBtnDownAt = 0;
@@ -173,7 +177,7 @@ void loop() {
     }
 #else
     the_mesh.handleCommand(0, command, reply);  // NOTE: there is no sender_timestamp via serial!
-    if (reply[0] && !is_usb_off) {   // USB is already detached, do not block on the echo
+    if (reply[0] && !(is_usb_off && memcmp(reply, "OK", 2) == 0)) {   // USB was just detached, do not block on the echo
       Serial.print("  -> "); Serial.println(reply);
     }
 #endif
@@ -221,20 +225,29 @@ void loop() {
 #ifdef HAS_EXTERNAL_WATCHDOG
   external_watchdog.loop();
 #endif
+#if defined(RP2040_PLATFORM)
+  // RP2040 has no timed sleep: board.sleep() does not block, it parks the board in a
+  // low clock / USB-off profile that keeps receiving (see WaveshareBoard::sleep(); a no-op
+  // on boards that do not implement it). So this tracks idleness instead of sleeping in a
+  // loop: enter the profile after 60s without pending work, then re-evaluate every 5s.
   if (the_mesh.getNodePrefs()->powersaving_enabled) {
-#if defined(NRF52_PLATFORM)
-    if (!the_mesh.hasPendingWork()) {
-      board.sleep(0); // nrf ignores seconds param, sleeps whenever possible
-    }
-#else
     if (the_mesh.hasPendingWork()) {
       lastActive = millis();   // keep postponing while work is pending
     } else if (the_mesh.millisHasNowPassed(lastActive + nextSleepinSecs * 1000)) {
-      board.sleep(30);     // boards with no wake timer ignore 'secs': they drop to the low
-                           // clock / USB-off profile and keep receiving. See WaveshareBoard::sleep().
+      board.sleep(30);     // 'secs' is ignored
       lastActive = millis();
-      nextSleepinSecs = 5; // re-evaluate 5s after each low-power entry
+      nextSleepinSecs = 5;
+    }
+  }
+#else
+  if (the_mesh.getNodePrefs()->powersaving_enabled && !the_mesh.hasPendingWork()) {
+#if defined(NRF52_PLATFORM)
+    board.sleep(0); // nrf ignores seconds param, sleeps whenever possible
+#else
+    if (the_mesh.millisHasNowPassed(POWERSAVING_FIRSTSLEEP_SECS * 1000)) { // To check if it is time to sleep
+      board.sleep(30); // Sleep. Wake up after a while or when receiving a LoRa packet
     }
 #endif
   }
+#endif
 }
