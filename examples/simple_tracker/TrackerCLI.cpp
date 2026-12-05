@@ -146,9 +146,11 @@ bool TrackerMesh::handleTrackerConfigCommand(char* command, char* reply) {
       _ignore_external_power = true;
       _external_power_paused = false;
       queueImmediateCycle("external-power-ignore");
+      persistTrackerConfig();
       strcpy(reply, "OK");
     } else if (memcmp(&command[24], "off", 3) == 0) {
       _ignore_external_power = false;
+      persistTrackerConfig();
       strcpy(reply, "OK");
     } else {
       strcpy(reply, "Error: use tracker extpower ignore on|off");

@@ -25,6 +25,8 @@ private:
     GROUP_PSK_SIZE = 56,
   };
 
+  // /tracker.cfg layout. The V1 part is frozen; newer versions only append fields after it,
+  // so an older file still loads (appended fields take their defaults).
   struct TrackerConfigV1 {
     uint32_t magic;
     uint16_t version;
@@ -36,6 +38,12 @@ private:
     uint8_t reserved2[2];
     char group_name[GROUP_NAME_SIZE];
     char group_psk[GROUP_PSK_SIZE];
+  };
+
+  struct TrackerConfigV2 {
+    TrackerConfigV1 v1;
+    uint8_t ignore_external_power;   // 'tracker extpower ignore on|off'
+    uint8_t reserved3[3];
   };
 
   struct GPSState {
@@ -55,7 +63,7 @@ private:
   };
 
   static const uint32_t TRACKER_CONFIG_MAGIC = 0x544B5231UL;
-  static const uint16_t TRACKER_CONFIG_VERSION = 1;
+  static const uint16_t TRACKER_CONFIG_VERSION = 2;
 
   uint32_t _interval_secs = TRACKER_DEFAULT_INTERVAL_SECS;
   uint32_t _gps_timeout_secs = TRACKER_DEFAULT_GPS_TIMEOUT_SECS;

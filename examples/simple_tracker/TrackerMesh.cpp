@@ -459,8 +459,10 @@ bool TrackerMesh::persistTrackerConfig() {
     return false;
   }
 
-  TrackerConfigV1 cfg;
-  memset(&cfg, 0, sizeof(cfg));
+  TrackerConfigV2 file_cfg;
+  memset(&file_cfg, 0, sizeof(file_cfg));
+  TrackerConfigV1& cfg = file_cfg.v1;
+  file_cfg.ignore_external_power = _ignore_external_power ? 1 : 0;
   cfg.magic = TRACKER_CONFIG_MAGIC;
   cfg.version = TRACKER_CONFIG_VERSION;
   cfg.interval_secs = _interval_secs;
@@ -480,10 +482,10 @@ bool TrackerMesh::persistTrackerConfig() {
     return false;
   }
 
-  size_t written = file.write((const uint8_t*)&cfg, sizeof(cfg));
+  size_t written = file.write((const uint8_t*)&file_cfg, sizeof(file_cfg));
   file.close();
-  if (written != sizeof(cfg)) {
-    TRACKER_DBG("config save failed: short write (%u/%u)", (unsigned)written, (unsigned)sizeof(cfg));
+  if (written != sizeof(file_cfg)) {
+    TRACKER_DBG("config save failed: short write (%u/%u)", (unsigned)written, (unsigned)sizeof(file_cfg));
     return false;
   }
 
@@ -502,19 +504,27 @@ bool TrackerMesh::loadTrackerConfig() {
     return false;
   }
 
-  TrackerConfigV1 cfg;
-  memset(&cfg, 0, sizeof(cfg));
-  size_t read_len = file.read((uint8_t*)&cfg, sizeof(cfg));
+  TrackerConfigV2 file_cfg;
+  memset(&file_cfg, 0, sizeof(file_cfg));
+  size_t read_len = file.read((uint8_t*)&file_cfg, sizeof(file_cfg));
   file.close();
-  if (read_len != sizeof(cfg)) {
-    TRACKER_DBG("config load ignored: size mismatch (%u/%u)", (unsigned)read_len, (unsigned)sizeof(cfg));
+  TrackerConfigV1& cfg = file_cfg.v1;
+  if (read_len < sizeof(TrackerConfigV1)) {
+    TRACKER_DBG("config load ignored: size mismatch (%u/%u)", (unsigned)read_len, (unsigned)sizeof(TrackerConfigV1));
     return false;
   }
 
-  if (cfg.magic != TRACKER_CONFIG_MAGIC || cfg.version != TRACKER_CONFIG_VERSION) {
+  if (cfg.magic != TRACKER_CONFIG_MAGIC || cfg.version < 1 || cfg.version > TRACKER_CONFIG_VERSION) {
     TRACKER_DBG("config load ignored: bad header");
     return false;
   }
+  if (cfg.version >= 2 && read_len < sizeof(TrackerConfigV2)) {
+    TRACKER_DBG("config load ignored: truncated v2 file (%u/%u)", (unsigned)read_len, (unsigned)sizeof(TrackerConfigV2));
+    return false;
+  }
+
+  // fields added after V1: defaults when the file predates them
+  _ignore_external_power = (cfg.version >= 2) ? (file_cfg.ignore_external_power != 0) : false;
 
   if (cfg.interval_secs >= 30 && cfg.interval_secs <= 86400) {
     _interval_secs = cfg.interval_secs;
