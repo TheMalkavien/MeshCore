@@ -14,7 +14,7 @@
 #define NOISE_FLOOR_BATCH_TIMEOUT  30000  // ms a single calibration batch may take
 
 static volatile uint8_t state = STATE_IDLE;
-static PhysicalLayer* g_radio_for_sleep = NULL;
+static RadioLibWrapper* g_wrapper_for_sleep = nullptr;
 
 // Optional board hooks for platforms that idle the MCU between radio events while
 // RadioLib owns the DIO1 interrupt callback. All three are weak no-ops by default.
@@ -27,17 +27,7 @@ extern "C" bool meshcore_radio_irq_pending(void) {
 }
 extern "C" bool meshcore_radio_prepare_for_sleep(void) __attribute__((weak));
 extern "C" bool meshcore_radio_prepare_for_sleep(void) {
-  if (state & STATE_INT_READY) {
-    return true;
-  }
-  // Make sure the radio is actually in RX before the core idles, otherwise there
-  // would be no DIO1 edge to wake it.
-  if (((state & ~STATE_INT_READY) != STATE_RX) && g_radio_for_sleep) {
-    if (g_radio_for_sleep->startReceive() == RADIOLIB_ERR_NONE) {
-      state = STATE_RX;
-    }
-  }
-  return (state & STATE_INT_READY) != 0;
+  return g_wrapper_for_sleep ? g_wrapper_for_sleep->prepareForSleep() : false;
 }
 
 // this function is called when a complete packet
@@ -53,7 +43,7 @@ void setFlag(void) {
 }
 
 void RadioLibWrapper::begin() {
-  g_radio_for_sleep = _radio;
+  g_wrapper_for_sleep = this;
   _radio->setPacketReceivedAction(setFlag);  // this is also SentComplete interrupt
   _preamble_sf = getSpreadingFactor();
   _radio->setPreambleLength(preambleLengthForSF(_preamble_sf)); // longer preamble for lower SF improves reliability
@@ -338,4 +328,15 @@ PacketMillis RadioLibWrapper::calcMaxPacketMillis(uint8_t sf, float bw, uint8_t 
   _max_packet_millis = pm.preambleMillis + pm.payloadMillis;
 
   return pm;
+}
+
+// Returns true when the radio still needs the main loop (so the core must NOT idle yet),
+// false when it is parked in RX and the next DIO1 edge will wake it.
+bool RadioLibWrapper::prepareForSleep() {
+  if ((state & ~STATE_INT_READY) == STATE_TX_WAIT) return true;   // transmitting: restarting RX here would cut the packet
+  if (state & STATE_INT_READY) return true;
+  // Make sure the radio is actually in RX before the core idles, otherwise there
+  // would be no DIO1 edge to wake it.
+  if ((state & ~STATE_INT_READY) != STATE_RX) startRecv();
+  return (state & STATE_INT_READY) != 0 || state != STATE_RX;
 }

@@ -72,6 +72,7 @@ public:
   bool isMidPacket() override { return _mid_packet; }
   uint32_t getMaxPacketMillis() const override { return _max_packet_millis; }
   uint32_t getPreambleMillis() const override { return _preamble_millis; }
+  bool prepareForSleep();
 
   virtual void setParams(float freq, float bw, uint8_t sf, uint8_t cr) = 0;
   uint32_t getRngSeed();
