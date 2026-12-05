@@ -77,6 +77,8 @@ struct DryRunSink {
   uint32_t pos;
   uint32_t limit;
   uint32_t crc;         // CRC32 of the output, up to the last full window
+  NRF52OtaImageTap tap; // optional observer of the output, fed along with the CRC
+  void *tap_ctx;
 };
 
 static int dryRunPut(void *ctx, uint8_t b) {
@@ -88,6 +90,7 @@ static int dryRunPut(void *ctx, uint8_t b) {
   // rather than paying a call into the CRC for every single byte.
   if ((s->pos & (DRY_RUN_WINDOW - 1)) == 0) {
     s->crc = ota_crc32_update(s->crc, s->window, DRY_RUN_WINDOW);
+    if (s->tap) s->tap(s->tap_ctx, s->window, DRY_RUN_WINDOW);
   }
   return 0;
 }
@@ -335,7 +338,7 @@ static bool appMatchesStagedImage(const NRF52OTARecord *rec) {
 // Shared by the boot path and the 'ota dryrun' command. On success *crc_out
 // (optional) receives the CRC32 of the decompressed image.
 static bool runDryRun(const NRF52OTARecord *rec, char reply[], size_t reply_len,
-                      uint32_t *crc_out) {
+                      uint32_t *crc_out, NRF52OtaImageTap tap = nullptr, void *tap_ctx = nullptr) {
   uint8_t *window = (uint8_t *) malloc(DRY_RUN_WINDOW);
   ota_inflate_state *st = (ota_inflate_state *) malloc(sizeof(ota_inflate_state));
   if (window == NULL || st == NULL) {
@@ -345,7 +348,7 @@ static bool runDryRun(const NRF52OTARecord *rec, char reply[], size_t reply_len,
     return false;
   }
 
-  DryRunSink dry = { window, 0, nrf52OtaAppSize(), 0 };
+  DryRunSink dry = { window, 0, nrf52OtaAppSize(), 0, tap, tap_ctx };
   ota_inflate_sink sink = { &dry, dryRunPut, dryRunPeek };
 
   uint32_t out_len = 0, isize = 0;
@@ -353,6 +356,7 @@ static bool runDryRun(const NRF52OTARecord *rec, char reply[], size_t reply_len,
                             &sink, st, &out_len, &isize);
   // Whatever is left in the ring since it was last hashed.
   uint32_t crc = ota_crc32_update(dry.crc, window, dry.pos & (DRY_RUN_WINDOW - 1));
+  if (tap) tap(tap_ctx, window, dry.pos & (DRY_RUN_WINDOW - 1));
   free(window);
   free(st);
 
@@ -387,7 +391,7 @@ static bool runDryRun(const NRF52OTARecord *rec, char reply[], size_t reply_len,
   return true;
 }
 
-bool nrf52OtaDryRun(char reply[], size_t reply_len) {
+bool nrf52OtaDryRun(char reply[], size_t reply_len, NRF52OtaImageTap tap, void *tap_ctx) {
   NRF52OTARecord rec;
   if (!readRecord(&rec)) {
     snprintf(reply, reply_len, "no staged image");
@@ -397,7 +401,7 @@ bool nrf52OtaDryRun(char reply[], size_t reply_len) {
     snprintf(reply, reply_len, "MD5 mismatch");
     return false;
   }
-  return runDryRun(&rec, reply, reply_len, NULL);
+  return runDryRun(&rec, reply, reply_len, NULL, tap, tap_ctx);
 }
 
 const char *nrf52OtaLastApplyResult() {

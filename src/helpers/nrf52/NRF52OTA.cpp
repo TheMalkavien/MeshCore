@@ -109,6 +109,19 @@ bool NRF52OTAController::backendCommand(const char *sub, char reply[]) {
   return false;
 }
 
+// The dry run shows the decompressed image to the session's board check. It
+// cannot stop the inflate, so a refusal is remembered and acted on afterwards.
+struct NRF52OTAController::BoardTap {
+  NRF52OTAController *self;
+  char reply[140];
+  bool refused;
+};
+
+void NRF52OTAController::boardTap(void *ctx, const uint8_t *data, size_t len) {
+  BoardTap *t = (BoardTap *) ctx;
+  if (!t->refused && !t->self->checkImageBytes(data, len, t->reply)) t->refused = true;
+}
+
 // Everything received is verified, then recorded so the applier picks it up at
 // the next boot. This is where an update actually becomes pending.
 bool NRF52OTAController::armRecord(char reply[]) {
@@ -168,10 +181,24 @@ bool NRF52OTAController::armRecord(char reply[]) {
   flash_nrf5x_flush();
 
   char cause[48];
-  if (!nrf52OtaDryRun(cause, sizeof(cause))) {
+  BoardTap tap;
+  tap.self = this;
+  tap.reply[0] = 0;
+  tap.refused = false;
+  if (!nrf52OtaDryRun(cause, sizeof(cause), boardTap, &tap)) {
     OTA_DEBUG_PRINTLN("end failed: %s", cause);
     flash_nrf5x_erase(nrf52OtaRecordPage());   // disarm, keep running the old firmware
     snprintf(reply, 96, "Err - %s", cause);
+    return false;
+  }
+  // A perfectly valid image, but one that says it was built for another board:
+  // applying it is how a node goes deaf with no way to report it. This is the
+  // last point at which refusing costs nothing - nothing has been erased, and
+  // the applier at boot would not look.
+  if (tap.refused) {
+    OTA_DEBUG_PRINTLN("end failed: %s", tap.reply);
+    flash_nrf5x_erase(nrf52OtaRecordPage());
+    strcpy(reply, tap.reply);
     return false;
   }
 

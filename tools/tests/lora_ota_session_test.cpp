@@ -4,7 +4,9 @@
 // before they were merged into the shared base (RP2040OTA.cpp, ESP32OTA.cpp and
 // nrf52/NRF52OTA.cpp at b2aab082). The only departures from those strings are
 // the trailing ' mb=1' / ' md5=' fields of an active STATUS, 'mb=1' in every
-// START reply, and the 'Err - MD5 required' of a BEGIN without MD5.
+// START reply, the 'Err - MD5 required' of a BEGIN without MD5, and the board
+// identity: 'board=' in START and in the idle STATUS, the refusal of an image
+// that carries another board's marker.
 //
 // Build and run: tools/tests/run_lora_ota_session_test.sh
 
@@ -38,6 +40,9 @@ static void checkTrue(bool ok, const char *what, int line) {
 #define EXPECT_STR(got, want) checkStr((got), (want), __LINE__)
 #define EXPECT(cond) checkTrue((cond), #cond, __LINE__)
 
+// The id LoRaOTASession.cpp gives a host build that defines no OTA_BOARD_ID.
+#define BOARD "host_test_board"
+
 #define MD5_A "00112233445566778899aabbccddeeff"
 #define MD5_B "ffeeddccbbaa99887766554433221100"
 static const uint8_t MD5_A_RAW[16] = { 0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77,
@@ -70,6 +75,7 @@ public:
   using LoRaOTASession::isActive;
   using LoRaOTASession::isArmed;
   using LoRaOTASession::isStaged;
+  using LoRaOTASession::checkImageBytes;
 
 protected:
   bool backendStart(char reply[]) override {
@@ -203,7 +209,7 @@ static const char *binStatus(MemBackend &s, uint8_t bitmap_chunk = 0) {
 static void testTextNominal() {
   g_case = "text nominal";
   MemBackend s(16384);
-  EXPECT_STR(text(s, "status"), "OTA idle");
+  EXPECT_STR(text(s, "status"), "OTA idle board=" BOARD);
   EXPECT_STR(text(s, ""), "OTA: begin/write/end/status/abort");
   EXPECT_STR(text(s, "help"), "OTA: begin/write/end/status/abort");
   EXPECT_STR(text(s, "frobnicate"), "Err - unknown OTA cmd");
@@ -214,7 +220,7 @@ static void testTextNominal() {
   EXPECT_STR(text(s, "begin 300 " MD5_A), "Err - run 'start ota' first");
   EXPECT(!s.isSleepInhibited());
 
-  EXPECT_STR(start(s), "OK - OTA ready (100kB free, blk=16384, nack=miss, mb=1, vtor=10000000)");
+  EXPECT_STR(start(s), "OK - OTA ready (100kB free, blk=16384, nack=miss, mb=1, vtor=10000000, board=" BOARD ")");
   EXPECT(s.isSleepInhibited());
   EXPECT_STR(text(s, "status"), "OTA armed");
   EXPECT_STR(text(s, "  status  "), "OTA armed");
@@ -237,7 +243,7 @@ static void testTextNominal() {
   EXPECT(s.aborts == 0);
 
   // A new session can be opened over a staged image.
-  EXPECT_STR(start(s), "OK - OTA ready (100kB free, blk=16384, nack=miss, mb=1, vtor=10000000)");
+  EXPECT_STR(start(s), "OK - OTA ready (100kB free, blk=16384, nack=miss, mb=1, vtor=10000000, board=" BOARD ")");
   EXPECT_STR(text(s, "end"), "Err - OTA not started");
 }
 
@@ -246,16 +252,16 @@ static void testStartReplies() {
   MemBackend esp(16384);   // as ESP32 / nRF52: gz advertised, no extra field
   esp.gz = 1;
   esp.extra = "";
-  EXPECT_STR(start(esp), "OK - OTA ready (100kB free, blk=16384, gz=1, nack=miss, mb=1)");
+  EXPECT_STR(start(esp), "OK - OTA ready (100kB free, blk=16384, gz=1, nack=miss, mb=1, board=" BOARD ")");
   esp.gz = 0;
-  EXPECT_STR(start(esp), "OK - OTA ready (100kB free, blk=16384, gz=0, nack=miss, mb=1)");
+  EXPECT_STR(start(esp), "OK - OTA ready (100kB free, blk=16384, gz=0, nack=miss, mb=1, board=" BOARD ")");
 
   MemBackend page(4096);   // nRF52: one flash page per block
   page.gz = 1;
   page.extra = "";
-  EXPECT_STR(start(page), "OK - OTA ready (100kB free, blk=4096, gz=1, nack=miss, mb=1)");
+  EXPECT_STR(start(page), "OK - OTA ready (100kB free, blk=4096, gz=1, nack=miss, mb=1, board=" BOARD ")");
   EXPECT_STR(bin(page, LoRaOTASession::BIN_OP_START, NULL, 0),
-             "OK - OTA ready (100kB free, blk=4096, gz=1, nack=miss, mb=1)");
+             "OK - OTA ready (100kB free, blk=4096, gz=1, nack=miss, mb=1, board=" BOARD ")");
 
   // START on a transfer in progress is refused (the client resumes from it).
   EXPECT_STR(text(page, "begin 5000 " MD5_A), "OK - OTA begin");
@@ -327,7 +333,7 @@ static void testBinaryNominal() {
   MemBackend s(16384);
   const uint32_t size = 40000;   // 2 full blocks + 7232 bytes; 132 does not divide any of it
   EXPECT_STR(bin(s, LoRaOTASession::BIN_OP_START, NULL, 0),
-             "OK - OTA ready (100kB free, blk=16384, nack=miss, mb=1, vtor=10000000)");
+             "OK - OTA ready (100kB free, blk=16384, nack=miss, mb=1, vtor=10000000, board=" BOARD ")");
   EXPECT_STR(binBegin(s, size, 1, MD5_A_RAW), "OK - OTA begin");
 
   // Chunks are sent in order, with a STATUS each time a block boundary is crossed.
@@ -366,7 +372,7 @@ static void testFlushOnNextBlock() {
   g_case = "flush on next block";
   MemBackend s(1024);
   const size_t size = 2500;
-  EXPECT_STR(start(s), "OK - OTA ready (100kB free, blk=1024, nack=miss, mb=1, vtor=10000000)");
+  EXPECT_STR(start(s), "OK - OTA ready (100kB free, blk=1024, nack=miss, mb=1, vtor=10000000, board=" BOARD ")");
   EXPECT_STR(text(s, "begin 2500 " MD5_A), "OK - OTA begin");
   for (size_t off = 0; off < size; off += 100) {
     EXPECT_STR(textWrite(s, off, size - off < 100 ? size - off : 100), "OK");
@@ -535,7 +541,7 @@ static void testAbort() {
   textWrite(s, 0, 100);
   EXPECT_STR(text(s, "abort"), "OK - OTA aborted");
   EXPECT(s.client_aborts == 2 && !s.isActive() && !s.isArmed() && !s.isSleepInhibited());
-  EXPECT_STR(text(s, "status"), "OTA idle");
+  EXPECT_STR(text(s, "status"), "OTA idle board=" BOARD);
   EXPECT_STR(textWrite(s, 100, 100), "Err - OTA not started");
   EXPECT_STR(text(s, "begin 300 " MD5_A), "Err - run 'start ota' first");
 
@@ -546,7 +552,7 @@ static void testAbort() {
   EXPECT_STR(text(s, "end"), "OK - OTA staged, reboot now");
   EXPECT_STR(bin(s, LoRaOTASession::BIN_OP_ABORT, NULL, 0), "OK - OTA aborted");
   EXPECT(s.client_aborts == 3 && !s.isStaged() && !s.isSleepInhibited());
-  EXPECT_STR(text(s, "status"), "OTA idle");
+  EXPECT_STR(text(s, "status"), "OTA idle board=" BOARD);
   EXPECT_STR(text(s, "end"), "Err - OTA not started");
 }
 
@@ -565,7 +571,7 @@ static void testExpiry() {
     EXPECT(!s.isSleepInhibited());   // reported at once, before any tick
     s.tick();
     EXPECT(!s.isActive() && !s.isArmed() && s.aborts == 1 && s.client_aborts == 0);
-    EXPECT_STR(text(s, "status"), "OTA idle");
+    EXPECT_STR(text(s, "status"), "OTA idle board=" BOARD);
   }
   {
     // Without tick(), the next command finds the session expired.
@@ -591,10 +597,10 @@ static void testExpiry() {
     EXPECT(s.aborts == 0);
     // An armed session with no BEGIN expires too, also when START is what comes next.
     g_now += SESSION_TIMEOUT_MS + 1;
-    EXPECT_STR(start(s), "OK - OTA ready (100kB free, blk=16384, nack=miss, mb=1, vtor=10000000)");
+    EXPECT_STR(start(s), "OK - OTA ready (100kB free, blk=16384, nack=miss, mb=1, vtor=10000000, board=" BOARD ")");
     EXPECT(s.aborts == 1);
     g_now += SESSION_TIMEOUT_MS + 1;
-    EXPECT_STR(binStatus(s), "OTA idle");
+    EXPECT_STR(binStatus(s), "OTA idle board=" BOARD);
     EXPECT(s.aborts == 2);
   }
   {
@@ -633,10 +639,10 @@ static void testBackendFailures() {
     for (uint32_t off = 1024; off < 2048; off += 128) binWrite(s, off, 128);
     EXPECT_STR(binStatus(s), "Err - write failed (4)");
     EXPECT(s.aborts == 1 && s.client_aborts == 0 && !s.isActive() && !s.isArmed());
-    EXPECT_STR(binStatus(s), "OTA idle");
+    EXPECT_STR(binStatus(s), "OTA idle board=" BOARD);
     EXPECT_STR(bin(s, LoRaOTASession::BIN_OP_END, NULL, 0), "Err - OTA not started");
     s.fail_write_at = -1;
-    EXPECT_STR(start(s), "OK - OTA ready (100kB free, blk=1024, nack=miss, mb=1, vtor=10000000)");
+    EXPECT_STR(start(s), "OK - OTA ready (100kB free, blk=1024, nack=miss, mb=1, vtor=10000000, board=" BOARD ")");
   }
   {
     // ... or by END, for the last block.
@@ -660,8 +666,8 @@ static void testBackendFailures() {
     textWrite(s, 100, 100);
     EXPECT_STR(text(s, "end"), "Err - end failed (7)");
     EXPECT(s.aborts == 1 && s.client_aborts == 0 && !s.isActive() && !s.isStaged() && !s.isSleepInhibited());
-    EXPECT_STR(text(s, "status"), "OTA idle");
-    EXPECT_STR(start(s), "OK - OTA ready (100kB free, blk=1024, nack=miss, mb=1, vtor=10000000)");
+    EXPECT_STR(text(s, "status"), "OTA idle board=" BOARD);
+    EXPECT_STR(start(s), "OK - OTA ready (100kB free, blk=1024, nack=miss, mb=1, vtor=10000000, board=" BOARD ")");
   }
   {
     // Early refusal from the first bytes (the RP2040 vector table check).
@@ -690,7 +696,7 @@ static void testBackendFailures() {
 static void testNoStageBuffer() {
   g_case = "no stage buffer";
   MemBackend s(0, 4096);
-  EXPECT_STR(start(s), "OK - OTA ready (100kB free, blk=4096, nack=miss, mb=1, vtor=10000000)");
+  EXPECT_STR(start(s), "OK - OTA ready (100kB free, blk=4096, nack=miss, mb=1, vtor=10000000, board=" BOARD ")");
   EXPECT_STR(text(s, "begin 300 " MD5_A " 2"), "OK - OTA begin");
   EXPECT_STR(textWrite(s, 100, 100), "Err - offset 100 expected 0");
   EXPECT_STR(textWrite(s, 0, 100), "");
@@ -703,6 +709,166 @@ static void testNoStageBuffer() {
   EXPECT_STR(textWrite(s, 200, 100), "OK");
   EXPECT_STR(text(s, "end"), "OK - OTA staged, reboot now");
   EXPECT(s.written == 300 && memcmp(s.image, g_fw, 300) == 0);
+}
+
+// ---- board identity ----
+
+// Plants 'len' bytes in the test firmware; fillFirmware() undoes it.
+static void plant(size_t offset, const char *bytes, size_t len) {
+  memcpy(g_fw + offset, bytes, len);
+}
+#define PLANT(offset, literal) plant((offset), (literal), sizeof(literal))   // with its NUL
+
+// Sends g_fw[0..size) over the binary transport, a STATUS after each block as
+// a client does. Returns the last STATUS reply (the END reply when it got that far).
+static const char *binSendImage(MemBackend &s, uint32_t size, uint8_t ack_byte = 1) {
+  if (strcmp(binBegin(s, size, ack_byte, MD5_A_RAW), "OK - OTA begin") != 0) return g_reply;
+  for (uint32_t off = 0; off < size; off += 128) {
+    size_t n = size - off < 128 ? size - off : 128;
+    EXPECT_STR(binWrite(s, off, n), "");
+    if ((off + n) % 1024 == 0 || off + n == size) {
+      if (strncmp(binStatus(s), "OTA active", 10) != 0) return g_reply;
+    }
+  }
+  return bin(s, LoRaOTASession::BIN_OP_END, NULL, 0);
+}
+
+static void testBoardIdentity() {
+  g_case = "board identity";
+  const uint32_t size = 5000;
+  EXPECT(LoRaOTASession::boardId() != NULL && strcmp(LoRaOTASession::boardId(), BOARD) == 0);
+
+  {  // the image of this very board, marker across a block boundary: accepted
+    MemBackend s(1024);
+    PLANT(1020, "MCOTA-BOARD:" BOARD);
+    EXPECT_STR(start(s), "OK - OTA ready (100kB free, blk=1024, nack=miss, mb=1, vtor=10000000, board=" BOARD ")");
+    EXPECT_STR(binSendImage(s, size), "OK - OTA staged, reboot now");
+    EXPECT(s.written == size && s.aborts == 0);
+    fillFirmware();
+  }
+
+  {  // another board's image, marker across a block boundary: refused, binary transport
+    MemBackend s(1024);
+    PLANT(1020, "MCOTA-BOARD:other_board");
+    start(s);
+    // The write that hits the marker has no reply in binary transport: the
+    // STATUS that flushes the second block carries the refusal, and so does
+    // every STATUS until the next START.
+    EXPECT_STR(binSendImage(s, size), "Err - wrong image: board other_board, node " BOARD);
+    EXPECT(s.written == 1024);          // the block holding the end of the marker never reached the backend
+    EXPECT(s.aborts == 1 && !s.isActive() && !s.isArmed());
+    EXPECT_STR(binStatus(s), "Err - wrong image: board other_board, node " BOARD);
+    EXPECT_STR(text(s, "status"), "Err - wrong image: board other_board, node " BOARD);
+    EXPECT_STR(binWrite(s, 2048, 100), "");
+    EXPECT_STR(text(s, "end"), "Err - OTA not started");
+    EXPECT_STR(start(s), "OK - OTA ready (100kB free, blk=1024, nack=miss, mb=1, vtor=10000000, board=" BOARD ")");
+    EXPECT_STR(text(s, "status"), "OTA armed");
+    EXPECT_STR(text(s, "abort"), "OK - OTA aborted");
+    EXPECT_STR(text(s, "status"), "OTA idle board=" BOARD);
+
+    // Same image, forced by the admin: bit 7 of the ack_every byte.
+    start(s);
+    EXPECT_STR(binSendImage(s, size, 0x80 | 4), "OK - OTA staged, reboot now");
+    EXPECT(s.written == size);
+    // The waiver is per session.
+    start(s);
+    EXPECT_STR(binSendImage(s, size, 4), "Err - wrong image: board other_board, node " BOARD);
+    fillFirmware();
+  }
+
+  {  // text transport: the refusal is the reply of the write that flushes the block
+    MemBackend s(1024);
+    PLANT(100, "MCOTA-BOARD:other_board");
+    start(s);
+    EXPECT_STR(text(s, "begin 5000 " MD5_A), "OK - OTA begin");
+    for (size_t off = 0; off < 1024; off += 64) EXPECT_STR(textWrite(s, off, 64), "OK");
+    EXPECT_STR(textWrite(s, 1024, 64), "Err - wrong image: board other_board, node " BOARD);
+    EXPECT(s.written == 0 && s.aborts == 1);
+    EXPECT_STR(text(s, "status"), "Err - wrong image: board other_board, node " BOARD);
+
+    // 'anyboard', with and without ack_every; it is part of what makes a
+    // repeated 'begin' the same 'begin'.
+    start(s);
+    EXPECT_STR(text(s, "begin 5000 " MD5_A " anyboard"), "OK - OTA begin");
+    EXPECT_STR(text(s, "begin 5000 " MD5_A " anyboard"), "OK - OTA begin");
+    EXPECT_STR(text(s, "begin 5000 " MD5_A), "Err - OTA already running");
+    for (size_t off = 0; off < 1024; off += 64) EXPECT_STR(textWrite(s, off, 64), "OK");
+    EXPECT_STR(textWrite(s, 1024, 64), "OK");
+    EXPECT(s.written == 1024);
+    EXPECT_STR(text(s, "abort"), "OK - OTA aborted");
+    start(s);
+    EXPECT_STR(text(s, "begin 5000 " MD5_A " 2 anyboard"), "OK - OTA begin");
+    EXPECT_STR(text(s, "begin 5000 " MD5_A " 2 anyboard x"), "Err - too many args");
+    EXPECT_STR(text(s, "begin 5000 " MD5_A " anyboardx"), "Err - bad ack_every");
+    fillFirmware();
+  }
+
+  {  // no stage buffer: each chunk goes straight to the backend, and is checked on the way
+    MemBackend s(0, 4096);
+    PLANT(90, "MCOTA-BOARD:other_board");   // across the chunks [0,100) and [100,200)
+    start(s);
+    EXPECT_STR(text(s, "begin 300 " MD5_A), "OK - OTA begin");
+    EXPECT_STR(textWrite(s, 0, 100), "OK");
+    EXPECT_STR(textWrite(s, 100, 100), "Err - wrong image: board other_board, node " BOARD);
+    EXPECT(s.written == 100 && s.aborts == 1);
+    fillFirmware();
+  }
+
+  {  // what is not a marker does not count, and does not hide the one that follows
+    MemBackend s(1024);
+    PLANT(200, "MCOTA-BOARD:");                    // the bare prefix, then a NUL
+    PLANT(300, "MCOTA-BOARD:%s (format string)");  // a space ends it: not an id
+    PLANT(400, "MCOTA-BOARD:0123456789012345678901234567890123456789012345678");   // 49 chars
+    PLANT(500, "MCOTA-BOARMCOTA-BOARD:" BOARD);    // a false start runs into the real one
+    PLANT(600, "MCOTA-BOARD:other_board");         // the first well-formed marker decided
+    start(s);
+    EXPECT_STR(binSendImage(s, size), "OK - OTA staged, reboot now");
+    PLANT(500, "MCOTA-BOARMCOTA-BOARD:third_board");
+    start(s);
+    EXPECT_STR(binSendImage(s, size), "Err - wrong image: board third_board, node " BOARD);
+    fillFirmware();
+
+    // No marker at all: an image from before the marker existed. Accepted.
+    start(s);
+    EXPECT_STR(binSendImage(s, size), "OK - OTA staged, reboot now");
+  }
+
+  {  // a gzip stream is opaque to the base: checking it is up to a backend that inflates
+    MemBackend s(1024);
+    g_fw[1] = 0x8b;
+    PLANT(100, "MCOTA-BOARD:other_board");
+    start(s);
+    EXPECT_STR(binSendImage(s, size), "OK - OTA staged, reboot now");
+    fillFirmware();
+
+    // ... which hands the inflated bytes to checkImageBytes() in pieces of its
+    // own choosing: the marker is found wherever the pieces are cut.
+    static const char marker[] = "xxMCOTA-BOARD:other_board\0yy";
+    char reply[200];
+    for (size_t cut = 0; cut <= sizeof(marker); cut++) {
+      text(s, "abort");
+      start(s);
+      EXPECT_STR(binBegin(s, size, 1, MD5_A_RAW), "OK - OTA begin");
+      strcpy(reply, "<unset>");
+      bool first = s.checkImageBytes((const uint8_t *) marker, cut, reply);
+      bool second = first && s.checkImageBytes((const uint8_t *) marker + cut, sizeof(marker) - cut, reply);
+      // "xx" + prefix + id + NUL: the verdict falls in the first piece only when it holds the NUL
+      EXPECT(first == (cut < 2 + 12 + 11 + 1));
+      EXPECT(!second);
+      EXPECT_STR(reply, "Err - wrong image: board other_board, node " BOARD);
+    }
+    // After the verdict the rest of the image is not looked at again.
+    text(s, "abort");
+    start(s);
+    EXPECT_STR(binBegin(s, size, 1, MD5_A_RAW), "OK - OTA begin");
+    static const char two[] = "MCOTA-BOARD:" BOARD "\0MCOTA-BOARD:other_board";
+    EXPECT(s.checkImageBytes((const uint8_t *) two, sizeof(two), reply));
+    // Forced: nothing is refused.
+    text(s, "abort");
+    start(s);
+    EXPECT_STR(binBegin(s, size, 0x80 | 1, MD5_A_RAW), "OK - OTA begin");
+    EXPECT(s.checkImageBytes((const uint8_t *) marker, sizeof(marker), reply));
+  }
 }
 
 int main() {
@@ -722,6 +888,7 @@ int main() {
   testExpiry();
   testBackendFailures();
   testNoStageBuffer();
+  testBoardIdentity();
   printf("%d checks, %d failed\n", g_checks, g_failed);
   return g_failed == 0 ? 0 : 1;
 }

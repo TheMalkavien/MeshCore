@@ -35,6 +35,13 @@ const char *nrf52OtaLastApplyResult();
 // every apply; also reachable from the CLI as 'ota dryrun' so an image can be
 // validated on the bench before the reboot that commits it.
 // Returns true on success; on failure 'reply' holds a short cause.
-bool nrf52OtaDryRun(char reply[], size_t reply_len);
+//
+// 'tap', when given, is shown the decompressed image, in order and in pieces:
+// the dry run is the one moment the node holds the image uncompressed without
+// anything being at stake, so that is where the controller reads the board
+// marker out of it. It only observes; the verdict is the caller's business.
+typedef void (*NRF52OtaImageTap)(void *ctx, const uint8_t *data, size_t len);
+bool nrf52OtaDryRun(char reply[], size_t reply_len,
+                    NRF52OtaImageTap tap = nullptr, void *tap_ctx = nullptr);
 
 #endif

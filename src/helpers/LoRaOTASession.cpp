@@ -30,6 +30,54 @@
 #define OTA_STATUS_LIST_MAX 140
 #define OTA_STATUS_MAX      150
 
+// ---- board identity ----
+//
+// The one copy of this build's identity. A client reads "MCOTA-BOARD:<id>\0"
+// out of the image file, the node reads <id> out of this very array for its
+// 'board=' field and uses its first bytes as the search pattern for the check
+// on incoming images - so the image holds the marker text exactly once, and
+// what a node announces cannot drift from what its image carries. Referenced
+// by the code below, hence kept by --gc-sections; 'used' says so explicitly.
+// Lives in this file, which only OTA-capable builds compile to anything.
+#if defined(LORA_OTA_HOST_TEST) && !defined(OTA_BOARD_ID)
+  #define OTA_BOARD_ID "host_test_board"
+#endif
+
+#define OTA_BOARD_MARKER_PREFIX     "MCOTA-BOARD:"
+#define OTA_BOARD_MARKER_PREFIX_LEN (sizeof(OTA_BOARD_MARKER_PREFIX) - 1)
+
+#ifdef OTA_BOARD_ID
+  // The id travels as a bare field value ('board=<id>' among comma and space
+  // separated fields) and is matched by clients as [A-Za-z0-9._+-]+.
+  constexpr bool otaBoardIdCharOk(char c) {
+    return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')
+        || c == '.' || c == '_' || c == '+' || c == '-';
+  }
+  constexpr bool otaBoardIdOk(const char *s) {
+    return *s == 0 ? true : (otaBoardIdCharOk(*s) && otaBoardIdOk(s + 1));
+  }
+  static_assert(sizeof(OTA_BOARD_ID) > 1 && sizeof(OTA_BOARD_ID) - 1 <= LORA_OTA_BOARD_ID_MAX,
+                "OTA_BOARD_ID must be a quoted string of 1..32 characters");
+  static_assert(otaBoardIdOk(OTA_BOARD_ID), "OTA_BOARD_ID: only A-Z a-z 0-9 . _ + - are allowed");
+
+  extern const char lora_ota_board_marker[];
+  __attribute__((used)) const char lora_ota_board_marker[] = OTA_BOARD_MARKER_PREFIX OTA_BOARD_ID;
+#endif
+
+const char *LoRaOTASession::boardId() {
+#ifdef OTA_BOARD_ID
+  return lora_ota_board_marker + OTA_BOARD_MARKER_PREFIX_LEN;
+#else
+  return NULL;
+#endif
+}
+
+enum : uint8_t {
+  SCAN_PREFIX,   // looking for the marker prefix, _scan_pos chars of it matched
+  SCAN_ID,       // prefix seen, collecting the id up to its NUL
+  SCAN_OFF       // verdict reached, check waived, or nothing to compare with
+};
+
 // True when 'sub' starts with the whole word 'word' (end of string or a space after it).
 static bool isCommand(const char *sub, const char *word) {
   size_t n = strlen(word);
@@ -52,6 +100,9 @@ LoRaOTASession::LoRaOTASession(const Config &config) : _cfg(config) {
   _staged = false;
   _reboot_grace = false;
   _head_checked = false;
+  _any_board = false;
+  _refusal[0] = 0;
+  resetBoardScan();
   _stage_range_count = 0;
   _ack_every_chunks = 1;
   _chunks_since_ack = 0;
@@ -79,6 +130,8 @@ void LoRaOTASession::clearSession() {
   _reboot_grace = false;
   _awaiting_reboot_since = 0;
   _head_checked = false;
+  _any_board = false;
+  resetBoardScan();   // _refusal is kept: STATUS reports it until the next START
   _md5[0] = 0;
   _expected_size = 0;
   _received_size = 0;
@@ -103,6 +156,65 @@ void LoRaOTASession::dropSession() {
 
 void LoRaOTASession::backendIdleStatus(char reply[]) {
   strcpy(reply, "OTA idle");
+}
+
+void LoRaOTASession::resetBoardScan() {
+  _stream_typed = false;
+  _stream_raw = false;
+  _scan_pos = 0;
+  // A build with no identity of its own has nothing to compare an image with.
+  _scan_state = (boardId() != NULL && !_any_board) ? SCAN_PREFIX : SCAN_OFF;
+}
+
+// One pass, no buffering of the image: the state carries a marker across the
+// boundary of two calls. The prefix has no repeated 'M', so a failed match
+// can only restart at the byte that broke it. The first well-formed marker
+// decides, exactly as the client's own search does (findImageBoardMarker in
+// tools/web_ota_otg/app.js): a prefix followed by anything but a printable id
+// and its NUL is some other text and the search goes on.
+bool LoRaOTASession::checkImageBytes(const uint8_t *data, size_t len, char reply[]) {
+#ifdef OTA_BOARD_ID
+  for (size_t i = 0; i < len && _scan_state != SCAN_OFF; i++) {
+    const uint8_t c = data[i];
+    if (_scan_state == SCAN_ID) {
+      if (c == 0 && _scan_pos > 0) {
+        _scan_id[_scan_pos] = 0;
+        _scan_state = SCAN_OFF;
+        if (strcmp(_scan_id, boardId()) != 0) {
+          snprintf(_refusal, sizeof(_refusal), "Err - wrong image: board %s, node %s", _scan_id, boardId());
+          strcpy(reply, _refusal);
+          return false;
+        }
+        return true;
+      }
+      if (c >= 0x21 && c <= 0x7e && _scan_pos < LORA_OTA_BOARD_SCAN_ID_MAX) {
+        _scan_id[_scan_pos++] = (char) c;
+        continue;
+      }
+      _scan_state = SCAN_PREFIX;   // not a marker; this byte may start one
+      _scan_pos = 0;
+    }
+    if (_scan_pos == 0 && c != (uint8_t) lora_ota_board_marker[0]) {
+      // Nothing matched so far: jump to the next candidate rather than walk
+      // megabytes of image one state transition at a time.
+      const void *next = memchr(data + i, lora_ota_board_marker[0], len - i);
+      if (next == NULL) break;
+      i = (size_t)((const uint8_t *) next - data);
+      _scan_pos = 1;
+    } else if (c == (uint8_t) lora_ota_board_marker[_scan_pos]) {
+      _scan_pos++;
+    } else {
+      _scan_pos = (c == (uint8_t) lora_ota_board_marker[0]) ? 1 : 0;
+    }
+    if (_scan_pos == OTA_BOARD_MARKER_PREFIX_LEN) {
+      _scan_state = SCAN_ID;
+      _scan_pos = 0;
+    }
+  }
+#else
+  (void) data; (void) len; (void) reply;
+#endif
+  return true;
 }
 
 // Size of the block currently being received (the last block of the transfer
@@ -250,8 +362,17 @@ void LoRaOTASession::buildStatus(char reply[], uint8_t bitmap_chunk) {
     strcpy(reply, "OTA staged, reboot now");
   } else if (_armed) {
     strcpy(reply, "OTA armed");
+  } else if (_refusal[0]) {
+    strcpy(reply, _refusal);
   } else {
     backendIdleStatus(reply);
+    // Lets an admin ask a node what it is before choosing a firmware. Only on
+    // the plain idle answer, and only whole.
+    if (boardId() != NULL && strncmp(reply, "OTA idle", 8) == 0) {
+      char field[LORA_OTA_BOARD_ID_MAX + 8];
+      snprintf(field, sizeof(field), " board=%s", boardId());
+      appendIfFits(reply, OTA_STATUS_LIST_MAX, field);
+    }
   }
 }
 
@@ -354,6 +475,7 @@ bool LoRaOTASession::startSession(const char *id, char reply[]) {
   }
 
   clearSession();
+  _refusal[0] = 0;
   _armed = true;
   _last_activity_millis = OTA_NOW_MS();
 
@@ -374,7 +496,16 @@ bool LoRaOTASession::startSession(const char *id, char reply[]) {
   if (info.has_free) n += sprintf(reply + n, "%lukB free, ", (unsigned long) info.free_kb);
   n += sprintf(reply + n, "blk=%u", (unsigned int) flushBlockBytes());
   if (info.gz >= 0) n += sprintf(reply + n, ", gz=%d", (int) info.gz);
-  sprintf(reply + n, ", nack=miss, mb=1%s)", info.extra);
+  n += sprintf(reply + n, ", nack=miss, mb=1%s", info.extra);
+  // board=: what this node is, for the client to hold against the marker of
+  // the image it is about to send. Last, so that it is the field to go if the
+  // reply ever ran out of room - whole or not at all, a cut id would name
+  // another board. Clients have always picked the fields they know by name and
+  // ignored the rest.
+  if (boardId() != NULL && (size_t) n + 8 + strlen(boardId()) + 1 < OTA_STATUS_MAX) {
+    n += sprintf(reply + n, ", board=%s", boardId());
+  }
+  strcpy(reply + n, ")");
   OTA_DEBUG_PRINTLN("session armed: %s", reply);
   return true;
 }
@@ -440,7 +571,7 @@ bool LoRaOTASession::beginAllowed(char reply[]) {
   return true;
 }
 
-// ota begin <size> <md5> [ack_every]
+// ota begin <size> <md5> [ack_every] [anyboard]
 bool LoRaOTASession::commandBegin(const char *sub, char reply[]) {
   if (!beginAllowed(reply)) return true;
 
@@ -459,6 +590,7 @@ bool LoRaOTASession::commandBegin(const char *sub, char reply[]) {
   sub = skipSpaces(endptr);
 
   bool has_md5 = false;
+  bool any_board = false;
   uint16_t ack_every = 1;
   char md5[33];
   memset(md5, 0, sizeof(md5));
@@ -506,7 +638,7 @@ bool LoRaOTASession::commandBegin(const char *sub, char reply[]) {
       sub = skipSpaces(tok1_end);
     }
 
-    if (*sub != 0) {
+    if (*sub != 0 && !isCommand(sub, "anyboard")) {
       const char *tok2 = sub;
       const char *tok2_end = tok2;
       while (*tok2_end && *tok2_end != ' ') {
@@ -528,6 +660,13 @@ bool LoRaOTASession::commandBegin(const char *sub, char reply[]) {
       sub = skipSpaces(tok2_end);
     }
 
+    // The admin's way round the board check, for an image deliberately built
+    // for another board id (see checkImageBytes).
+    if (isCommand(sub, "anyboard")) {
+      any_board = true;
+      sub = skipSpaces(sub + 8);
+    }
+
     if (*sub != 0) {
       OTA_DEBUG_PRINTLN("begin rejected: too many args");
       strcpy(reply, "Err - too many args");
@@ -535,10 +674,10 @@ bool LoRaOTASession::commandBegin(const char *sub, char reply[]) {
     }
   }
 
-  return doBegin((size_t) size_ul, has_md5 ? md5 : NULL, ack_every, reply);
+  return doBegin((size_t) size_ul, has_md5 ? md5 : NULL, ack_every, any_board, reply);
 }
 
-bool LoRaOTASession::doBegin(size_t size, const char *md5_hex, uint16_t ack_every, char reply[]) {
+bool LoRaOTASession::doBegin(size_t size, const char *md5_hex, uint16_t ack_every, bool any_board, char reply[]) {
   // Every published client has always sent the MD5. Without it nothing checks
   // that the bytes staged are the bytes sent, so an image that arrived damaged
   // would be flashed.
@@ -552,7 +691,8 @@ bool LoRaOTASession::doBegin(size_t size, const char *md5_hex, uint16_t ack_ever
     // Same size, same MD5, same ack cadence: this is the 'begin' already
     // accepted, so it gets the answer the first one got and changes nothing.
     // Anything else is a different transfer trying to start on top of this one.
-    if (size == _expected_size && ack_every == _ack_every_chunks && strcasecmp(md5_hex, _md5) == 0) {
+    if (size == _expected_size && ack_every == _ack_every_chunks && any_board == _any_board
+        && strcasecmp(md5_hex, _md5) == 0) {
       OTA_DEBUG_PRINTLN("begin repeated, nothing received yet: same answer");
       strcpy(reply, "OK - OTA begin");
     } else {
@@ -569,6 +709,8 @@ bool LoRaOTASession::doBegin(size_t size, const char *md5_hex, uint16_t ack_ever
 
   _active = true;
   _head_checked = false;
+  _any_board = any_board;
+  resetBoardScan();
   memcpy(_md5, md5_hex, 32);
   _md5[32] = 0;
   _expected_size = size;
@@ -835,7 +977,15 @@ bool LoRaOTASession::writeChunk(size_t offset, const uint8_t *chunk, size_t chun
 }
 
 bool LoRaOTASession::writeBackend(const uint8_t *data, size_t len, char reply[]) {
-  if (backendWrite(data, len, reply)) return true;
+  // A raw image is its own uncompressed form, so the board check can read it
+  // on its way to the backend, before any of it is stored. A gzip stream means
+  // nothing until inflated: that one is the backend's to check, if it inflates
+  // on the node at all.
+  if (!_stream_typed) {
+    _stream_typed = true;
+    _stream_raw = !(len >= 2 && data[0] == 0x1f && data[1] == 0x8b);
+  }
+  if ((!_stream_raw || checkImageBytes(data, len, reply)) && backendWrite(data, len, reply)) return true;
   OTA_DEBUG_PRINTLN("write failed at %lu: %s", (unsigned long) _received_size, reply);
   dropSession();   // a partial image is useless
   return false;
@@ -873,6 +1023,9 @@ bool LoRaOTASession::handleBinaryCommand(uint8_t opcode, const uint8_t *payload,
 
     case BIN_OP_BEGIN: {
       // <size:u32 little-endian><ack_every:u8><md5:16 bytes>
+      // Bit 7 of the ack_every byte is the binary form of 'anyboard': the byte
+      // was always range-checked to 1..64, so no client ever set it, and it
+      // cannot be mistaken for cipher padding the way a trailing byte could.
       if (payload_len < 5) {
         strcpy(reply, "Err - bad begin payload");
         return true;
@@ -882,7 +1035,8 @@ bool LoRaOTASession::handleBinaryCommand(uint8_t opcode, const uint8_t *payload,
       // but it has no effect in binary transport: every intermediate write ACK
       // is suppressed there (see BIN_OP_WRITE), so the checkpoint cadence is
       // decided entirely by the client via BIN_OP_STATUS.
-      uint8_t ack_every = payload[4];
+      const bool any_board = (payload[4] & 0x80) != 0;
+      uint8_t ack_every = payload[4] & 0x7f;
       if (ack_every < 1 || ack_every > 64) {
         strcpy(reply, "Err - ack_every range 1..64");
         return true;
@@ -900,7 +1054,7 @@ bool LoRaOTASession::handleBinaryCommand(uint8_t opcode, const uint8_t *payload,
       // whether the MD5 can be there at all.
       char md5_hex[33];
       if (payload_len >= 21) bytesToHex(&payload[5], 16, md5_hex);
-      return doBegin((size_t) size, payload_len >= 21 ? md5_hex : NULL, ack_every, reply);
+      return doBegin((size_t) size, payload_len >= 21 ? md5_hex : NULL, ack_every, any_board, reply);
     }
 
     case BIN_OP_WRITE: {

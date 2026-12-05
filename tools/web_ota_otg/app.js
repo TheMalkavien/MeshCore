@@ -19,6 +19,7 @@ const OTA_BIN_OP = {
 // est tronquée et la cible rejette silencieusement chaque write (vérifié sur
 // le terrain avec 160). 132 garde une marge et reste la valeur éprouvée.
 const OTA_BINARY_MAX_CHUNK = 132;
+const OTA_BEGIN_ANY_BOARD = 0x80;
 // Silence après un STATUS resté sans réponse, avant d'émettre à nouveau : délai
 // de réponse de la cible (40 ms), écoute avant émission (jusqu'à ~400 ms), puis
 // la réponse elle-même (~50 ms à SF5). En dessous, une réponse tardive percute
@@ -952,6 +953,9 @@ function isOtaSessionGoneReply(text) {
 // Identité de carte annoncée par la cible : champ optionnel 'board=<id>', où
 // qu'il soit dans la réponse START. Absent sur les firmwares qui ne l'annoncent
 // pas : null, et l'appelant garde alors le comportement historique.
+// L'identifiant désigne la CARTE (répertoire de variant, cf. tools/ota_board_id.py),
+// pas l'environnement : passer d'un env à l'autre de la même carte (repeater →
+// repeater_lora_ota, room server…) compare donc égal, sans dérogation.
 function parseOtaBoardId(text) {
   const m = /(?:^|[\s(,;])board=([A-Za-z0-9._\-+]{1,48})/.exec(String(text || ""));
   return m ? m[1] : null;
@@ -3994,6 +3998,18 @@ async function checkImageAgainstStartReply(startReply, firmwareVariants) {
     appendLog(`Carte : cible « ${id.target} », image « ${id.image} » — identiques.`);
     return id;
   }
+  if (id.verdict === "unknown" && id.target && rawImage && !id.image) {
+    // La cible sait s'identifier, donc son firmware embarque l'OTA LoRa et son
+    // marqueur ; l'image n'en a pas. Soit elle date d'avant le marqueur (retour
+    // arrière légitime), soit c'est un build SANS récepteur OTA LoRa : rien ne
+    // permet de trancher, donc pas de blocage, mais l'avertissement est net.
+    appendLog(
+      `ATTENTION : la cible annonce la carte « ${id.target} » mais l'image ne porte aucun marqueur MCOTA-BOARD. `
+      + "C'est soit un firmware antérieur au marqueur, soit un build sans OTA LoRa : dans les deux cas la carte "
+      + "n'est pas vérifiable, et après ce flash le nœud peut ne plus être joignable en OTA LoRa."
+    );
+    return id;
+  }
   if (id.verdict === "unknown") {
     appendLog(
       "Carte : identité non vérifiable ("
@@ -4015,7 +4031,11 @@ async function checkImageAgainstStartReply(startReply, firmwareVariants) {
       + "Choisis le firmware de la bonne carte."
     );
   }
-  appendLog("Dérogation : envoi confirmé par l'utilisateur malgré la différence de carte.");
+  // La cible contrôle elle aussi le marqueur de l'image qu'elle reçoit et la
+  // refuserait ('Err - wrong image: board …') : la dérogation lui est transmise
+  // avec le BEGIN ('anyboard'). Elle n'existe que sur les firmwares qui annoncent
+  // 'board=', les seuls pour lesquels on arrive ici.
+  appendLog("Dérogation : envoi confirmé par l'utilisateur malgré la différence de carte (BEGIN avec 'anyboard').");
   return { ...id, overridden: true };
 }
 
@@ -4425,8 +4445,9 @@ async function runBinaryOta(params) {
 
     // En reprise, la réponse est "already running" et n'annonce rien : l'image
     // a déjà été contrôlée au lancement qui a ouvert la session.
+    let anyBoard = false;
     if (!resuming) {
-      await checkImageAgainstStartReply(startReply, firmwareVariants);
+      anyBoard = Boolean((await checkImageAgainstStartReply(startReply, firmwareVariants)).overridden);
     }
 
     if (startRes.routeFlood !== undefined) {
@@ -4454,9 +4475,11 @@ async function runBinaryOta(params) {
       if (md5Bytes.length !== 16) {
         throw new Error("md5 firmware invalide (taille)");
       }
+      // Bit 7 de l'octet ack_every = 'anyboard' (dérogation au contrôle de carte
+      // de la cible). ack_every vaut 1..64 : le bit n'a jamais été émis avant.
       const beginPayload = concatBytes(
         u32ToBytesLE(fwSize),
-        Uint8Array.of(ackEvery & 0xff),
+        Uint8Array.of((ackEvery & 0x7f) | (anyBoard ? OTA_BEGIN_ANY_BOARD : 0)),
         md5Bytes
       );
       const sendBegin = () => client.sendOtaBinaryCmd(
@@ -5143,8 +5166,9 @@ async function runTextOta(params) {
 
     shouldCleanupTargetOta = true;
 
+    let anyBoard = false;
     if (!resuming) {
-      await checkImageAgainstStartReply(startReply, firmwareVariants);
+      anyBoard = Boolean((await checkImageAgainstStartReply(startReply, firmwareVariants)).overridden);
       const chosen = chooseFirmwareVariant(startReply, firmwareVariants);
       if (chosen) {
         applyFirmwareVariant(chosen, targetSupportsGzip(startReply) ? "cible avec décompression" : "cible gz=0, bin brut");
@@ -5154,7 +5178,7 @@ async function runTextOta(params) {
     // En reprise, la session a déjà accepté son BEGIN : le renvoyer ferait
     // échouer l'OTA ("already running"), y compris à offset 0.
     if (!resuming) {
-      let beginCmd = `ota begin ${fwSize} ${firmwareMd5} ${ackEvery}`;
+      let beginCmd = `ota begin ${fwSize} ${firmwareMd5} ${ackEvery}${anyBoard ? " anyboard" : ""}`;
       let beginRes = await client.sendRepeaterCmdAndWaitReply(targetHex, beginCmd, beginTimeoutSec);
       if (!beginRes.error && !isOkOtaReply(beginRes.reply) && ackEvery > 1) {
         const r = String(beginRes.reply || "").toLowerCase();
