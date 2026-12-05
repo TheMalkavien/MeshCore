@@ -131,10 +131,12 @@ This document provides an overview of CLI commands that can be sent to MeshCore 
 ### Ping a zero-hop neighbor
 **Usage:**
 - `ping <pubkey_prefix_or_pubkey> [count]`
+- `ping stop`
 
 **Parameters:**
 - `pubkey_prefix_or_pubkey`: Full public key, or a unique neighbor prefix from `neighbors`
-- `count` (optional): number of pings to send (default `1`, max `100`). Pings are paced ~0.7s apart.
+- `count` (optional): number of pings to send (default `1`, max `100`). Pings are paced ~1.7s apart; an unanswered ping times out after 8s.
+- `stop` (or `cancel`): cancels the ping session in progress, whether it was started locally or by a remote admin. Its owner gets the summary of the pings completed so far.
 
 **Note:** For a single ping, returns either `timeout` or link data as `rtt=<ms> snr_rx=<dB> snr_tx=<dB>`.
 
@@ -144,7 +146,11 @@ This document provides an overview of CLI commands that can be sent to MeshCore 
 
 **Note:** Uses the same direct `TRACE` mechanism as companion clients for zero-hop link probing.
 
-**Note:** Can be used from the local serial CLI or from a remote admin CLI session. Remote replies (each per-ping line and the summary) are sent asynchronously.
+**Note:** The target only answers if it forwards packets: a `TRACE` is relayed back, not replied to. Pinging a companion (unless its client repeat is on) or a repeater set to `repeat off` therefore always reports `timeout`, even over a perfect link.
+
+**Note:** Can be used from the local serial CLI or from a remote admin CLI session. In both cases the command returns immediately and the results (each per-ping line and the summary) arrive asynchronously, so the node keeps running normally meanwhile. Only one session runs at a time: a second `ping` answers `Err - ping busy` until the first one ends or is stopped.
+
+**Note:** `ping` with no argument prints a usage line.
 
 ---
 
