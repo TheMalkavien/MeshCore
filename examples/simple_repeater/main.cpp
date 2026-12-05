@@ -1,6 +1,9 @@
 #include <Arduino.h>   // needed for PlatformIO
 #include <Mesh.h>
-
+#ifdef MLK_PIN_SERIAL_RX
+// Boards that route the repeater console to a UART instead of USB CDC.
+#define Serial Serial2
+#endif
 #include "MyMesh.h"
 
 #ifdef ETHERNET_ENABLED
@@ -22,8 +25,22 @@ static char command[160];
 static char ethernet_command[160];
 #endif
 
+// Suppress the echo of a command that is about to detach USB: printing to a
+// detached CDC endpoint blocks until it times out.
+static bool isUsbOffCommand(const char *cmd) {
+  while (*cmd == ' ') cmd++;
+  if (strlen(cmd) > 3 && cmd[2] == '|') cmd += 3;   // optional 'xx|' CLI prefix
+  while (*cmd == ' ') cmd++;
+  return strcmp(cmd, "usb off") == 0;
+}
+
 // For power saving
+#if defined(RP2040_PLATFORM)
+static unsigned long lastActive = 0;        // last time there was work to do
+static unsigned long nextSleepinSecs = 60;  // first low-power entry is 1 minute after boot
+#else
 unsigned long POWERSAVING_FIRSTSLEEP_SECS = 120; // The first sleep (if enabled) from boot
+#endif
 
 #if defined(PIN_USER_BTN) && defined(_SEEED_SENSECAP_SOLAR_H_)
 static unsigned long userBtnDownAt = 0;
@@ -31,6 +48,10 @@ static unsigned long userBtnDownAt = 0;
 #endif
 
 void setup() {
+#ifdef MLK_PIN_SERIAL_RX
+  Serial.setRX(MLK_PIN_SERIAL_RX);
+  Serial.setTX(MLK_PIN_SERIAL_TX);
+#endif
   Serial.begin(115200);
   delay(1000);
 
@@ -144,18 +165,22 @@ void loop() {
   if (len > 0 && command[len - 1] == '\r') {  // received complete line
     Serial.print('\n');
     command[len - 1] = 0;  // replace newline with C string null terminator
+    bool is_usb_off = isUsbOffCommand(command);
     char reply[160];
     reply[0] = 0;
 #ifdef ETHERNET_ENABLED
     if (!ethernet_handle_command(command, reply)) {
       the_mesh.handleCommand(0, command, reply);
     }
-#else
-    the_mesh.handleCommand(0, command, reply);  // NOTE: there is no sender_timestamp via serial!
-#endif
     if (reply[0]) {
       Serial.print("  -> "); Serial.println(reply);
     }
+#else
+    the_mesh.handleCommand(0, command, reply);  // NOTE: there is no sender_timestamp via serial!
+    if (reply[0] && !(is_usb_off && memcmp(reply, "OK", 2) == 0)) {   // USB was just detached, do not block on the echo
+      Serial.print("  -> "); Serial.println(reply);
+    }
+#endif
 
     command[0] = 0;  // reset command buffer
   }
@@ -202,6 +227,21 @@ void loop() {
 #ifdef HAS_EXTERNAL_WATCHDOG
   external_watchdog.loop();
 #endif
+#if defined(RP2040_PLATFORM)
+  // RP2040 has no timed sleep: board.sleep() does not block, it parks the board in a
+  // low clock / USB-off profile that keeps receiving (see WaveshareBoard::sleep(); a no-op
+  // on boards that do not implement it). So this tracks idleness instead of sleeping in a
+  // loop: enter the profile after 60s without pending work, then re-evaluate every 5s.
+  if (the_mesh.getNodePrefs()->powersaving_enabled) {
+    if (the_mesh.hasPendingWork()) {
+      lastActive = millis();   // keep postponing while work is pending
+    } else if (the_mesh.millisHasNowPassed(lastActive + nextSleepinSecs * 1000)) {
+      board.sleep(30);     // 'secs' is ignored
+      lastActive = millis();
+      nextSleepinSecs = 5;
+    }
+  }
+#else
   if (the_mesh.getNodePrefs()->powersaving_enabled && !the_mesh.hasPendingWork()) {
 #if defined(NRF52_PLATFORM)
     board.sleep(0); // nrf ignores seconds param, sleeps whenever possible
@@ -211,4 +251,5 @@ void loop() {
     }
 #endif
   }
+#endif
 }

@@ -6,6 +6,17 @@
 
 #include <math.h>
 
+#if defined(ARDUINO_ARCH_RP2040) && defined(MLK_RP2040_LOWPOWER)
+  #include <pico/time.h>   // best_effort_wfe_or_timeout(), make_timeout_time_ms()
+
+  // Provided by RadioLibWrappers.cpp: true = the radio still needs the main loop (transmit
+  // in flight, IRQ not serviced yet, or it could not be put back in RX), do not idle.
+  extern "C" bool meshcore_radio_prepare_for_sleep(void) __attribute__((weak));
+
+  // Longest idle while a noise floor batch is collecting its one-sample-per-loop.
+  #define NOISE_FLOOR_SAMPLING_NAP_MILLIS   5
+#endif
+
 namespace mesh {
 
 #define MAX_RX_DELAY_MILLIS        32000  // 32 seconds
@@ -182,6 +193,73 @@ void Dispatcher::loop() {
   }
   checkRecv();
   checkSend();
+
+#if defined(ARDUINO_ARCH_RP2040) && defined(MLK_RP2040_LOWPOWER)
+  // Low-power idle: sleep the core until the nearest scheduled deadline (delayed inbound,
+  // scheduled TX, noise-floor calibration, and subclass work reported by nextAppWake())
+  // or until the radio DIO1 IRQ fires. best_effort_wfe_or_timeout() arms a hardware timer
+  // alarm (the same mechanism the core's sleep_ms uses) and waits on WFE, so wake-up does
+  // NOT rely on SysTick surviving WFI on RP2040.
+  //
+  // Never idle while a TX is in flight: 'outbound' covers the packets this dispatcher
+  // sent, the radio hook covers the rest (anything else transmitting, a DIO1 event not
+  // serviced yet) and puts the radio back in RX if checkSend() left it in standby (a
+  // transmit that failed to start) - without it the core would idle up to 2s with a deaf
+  // radio and no DIO1 edge to wake it.
+  if (outbound == NULL && !(meshcore_radio_prepare_for_sleep && meshcore_radio_prepare_for_sleep())) {
+    uint32_t sleep_ms = idleSleepMillis(_ms->getMillis());
+    // A calibration batch takes one RSSI sample per loop. Idling 2s per pass would starve
+    // it (about 15 of its 64 samples by the time it times out), so only nap between
+    // samples until it completes: a fraction of a second every calibration interval.
+    if (sleep_ms > NOISE_FLOOR_SAMPLING_NAP_MILLIS && _radio->isNoiseFloorSampling()) {
+      sleep_ms = NOISE_FLOOR_SAMPLING_NAP_MILLIS;
+    }
+    if (sleep_ms > 0) {
+      best_effort_wfe_or_timeout(make_timeout_time_ms(sleep_ms));
+    }
+  }
+#endif
+}
+
+uint32_t Dispatcher::idleSleepMillis(uint32_t now) const {
+  uint32_t sleep_ms = 2000;   // cap = noise-floor calib interval; also a safety net
+  int32_t d;
+
+  // periodic noise-floor calibration (always scheduled)
+  d = (int32_t)(next_floor_calib_time - now);
+  if (d <= 0) return 0;
+  if ((uint32_t)d < sleep_ms) sleep_ms = (uint32_t)d;
+
+  // periodic AGC reset (only when enabled)
+  if (getAGCResetInterval() > 0) {
+    d = (int32_t)(next_agc_reset_time - now);
+    if (d <= 0) return 0;
+    if ((uint32_t)d < sleep_ms) sleep_ms = (uint32_t)d;
+  }
+
+  // scheduled outbound (delayed TX) and delayed inbound (score-delayed RX) queues
+  uint32_t sched = _mgr->getNextOutboundSchedule();
+  if (sched != 0xFFFFFFFF) {
+    d = (int32_t)(sched - now);
+    if (d <= 0) return 0;
+    if ((uint32_t)d < sleep_ms) sleep_ms = (uint32_t)d;
+  }
+  sched = _mgr->getNextInboundSchedule();
+  if (sched != 0xFFFFFFFF) {
+    d = (int32_t)(sched - now);
+    if (d <= 0) return 0;
+    if ((uint32_t)d < sleep_ms) sleep_ms = (uint32_t)d;
+  }
+
+  // subclass-specific timed work (flood-retry, ping, ...)
+  uint32_t app = nextAppWake(now);
+  if (app != 0) {
+    d = (int32_t)(app - now);
+    if (d <= 0) return 0;
+    if ((uint32_t)d < sleep_ms) sleep_ms = (uint32_t)d;
+  }
+
+  return sleep_ms;
 }
 
 bool Dispatcher::tryParsePacket(Packet* pkt, const uint8_t* raw, int len) {
