@@ -160,12 +160,16 @@ jobs:
             env: waveshare_rp2040_lora_repeater
           - branch: feature/repeater-flood-retry
             env: waveshare_rp2040_lora_repeater
+          - branch: feature/repeater-trace
+            env: waveshare_rp2040_lora_repeater
           - branch: feature/lora-ota
             env: waveshare_rp2040_lora_repeater
           - branch: feature/rp2040-lowpower
             env: waveshare_rp2040_lora_repeater_lowpower
           - branch: feature/rxps-v2
             env: t1000e_companion_radio_ble
+          - branch: feature/esp32-lightsleep
+            env: heltec_v4_repeater_idf
     steps:
       - uses: actions/checkout@v6
         with:

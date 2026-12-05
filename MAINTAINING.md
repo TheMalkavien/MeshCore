@@ -36,8 +36,10 @@ upstream/dev
  └─ feature/core-enhancements          shared hardening + the hooks the others need
      ├─ feature/lbt-collision-avoidance  dispatch policy using shared radio hooks
      ├─ feature/rxps-v2                 SX1262/LR1110 receive duty cycle
+     │   └─ feature/esp32-lightsleep       ESP32 automatic light sleep (Heltec V4/V3 _idf envs)
      ├─ feature/repeater-ping           'ping' CLI command
      │   └─ feature/repeater-flood-retry   conditional flood retry
+     │       └─ feature/repeater-trace         'trace' CLI command (flood route discovery)
      ├─ feature/rp2040-lowpower         low-power idle, clock/voltage profiles
      │   └─ feature/lora-ota               mesh OTA + web updater
      ├─ tools/companion-tools           Python proxies + Telegram bridge
@@ -326,7 +328,8 @@ integration has been built — which the script has no way to know.
 
 ### A branch with no children
 
-`repeater-flood-retry`, `lora-ota`, `companion-tools`, `packaging/mlk-defaults`.
+`repeater-trace`, `esp32-lightsleep`, `lora-ota`, `companion-tools`,
+`packaging/mlk-defaults`.
 Nothing depends on them, so there is nothing to restack.
 
 ```bash
@@ -506,7 +509,8 @@ The earlier resolved merge in `review/rxps-v2-integration` remains a reference
 for the validated radio behavior. A production integration is regenerated from
 the source branches on `upstream/dev`, rather than copying that merge history.
 
-`feature/rxps-v2-esp32` carries the adaptation on top of `HTv4LowPower`, including
-its event loops, receive metadata handling and watchdog. `feature/rxps-v2-tracker`
-carries the T1000-E corrections on top of `sensor_tracker`. They stay separate
-from the patch_public stack.
+`feature/esp32-lightsleep` carries the ESP32 light sleep work extracted from
+`HTv4LowPower` (event loops, BLE low-power options, Heltec V4/V3 GPIO hygiene), on
+top of `feature/rxps-v2`, and is part of the stack. `HTv4LowPower` itself and
+`sensor_tracker` stay separate from the patch_public stack; the former
+`feature/rxps-v2-esp32` and `feature/rxps-v2-tracker` aliases are gone.

@@ -66,8 +66,14 @@ STACK=(
   "feature/lbt-collision-avoidance : feature/core-enhancements"
   "feature/repeater-ping        : feature/core-enhancements"
   "feature/repeater-flood-retry : feature/repeater-ping"
+  # trace reuses ping's async CLI path and edits the same repeater files as flood
+  # retry; chaining it here keeps those two from conflicting when merged.
+  "feature/repeater-trace       : feature/repeater-flood-retry"
   "feature/rp2040-lowpower      : feature/core-enhancements"
   "feature/rxps-v2             : feature/core-enhancements"
+  # ESP32 automatic light sleep (Heltec V4/V3 _idf envs). Sits on RXPS: it relies
+  # on its radio wrappers, sleep hook and TCXO delay setting.
+  "feature/esp32-lightsleep    : feature/rxps-v2"
   "feature/lora-ota             : feature/rp2040-lowpower"
   "tools/companion-tools        : feature/core-enhancements"
   "packaging/mlk-defaults       : feature/core-enhancements"
@@ -82,9 +88,11 @@ MERGE_ORDER=(
   feature/lbt-collision-avoidance
   feature/repeater-ping
   feature/repeater-flood-retry
+  feature/repeater-trace
   feature/rp2040-lowpower
   feature/lora-ota
   feature/rxps-v2
+  feature/esp32-lightsleep
   tools/companion-tools
   packaging/mlk-defaults
 )
