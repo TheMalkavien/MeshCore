@@ -294,24 +294,20 @@ void TrackerMesh::formatGPSStatus(char* reply, size_t reply_len) {
   } else {
     StrHelper::strncpy(course_buf, "n/a", sizeof(course_buf));
   }
+  // Kept short: a remote reply holds 160 chars (min_sats/min_age/mode are in 'tracker status').
   snprintf(reply, reply_len,
-    "gps: provider=%d enabled=%d valid=%d sats=%d age=%lus min_sats=%u min_age=%us mode=%s cached=%d lat=%.6f lon=%.6f alt=%.1f spd=%s dir=%s raw_lat=%ld raw_lon=%ld ts=%ld",
+    "gps: prov=%d en=%d valid=%d sats=%d age=%lus cached=%d lat=%.6f lon=%.6f alt=%.1f spd=%s dir=%s ts=%ld",
     gps.has_provider ? 1 : 0,
     gps.enabled ? 1 : 0,
     gps.valid ? 1 : 0,
     gps.sats,
     (unsigned long)age,
-    (unsigned)_min_sats,
-    (unsigned)_min_live_fix_age_secs,
-    _require_live_fix ? "live" : "cached",
     cached ? 1 : 0,
     sensors.node_lat,
     sensors.node_lon,
     sensors.node_altitude,
     speed_buf,
     course_buf,
-    gps.raw_lat,
-    gps.raw_lon,
     gps.timestamp);
 }
 
@@ -538,28 +534,33 @@ bool TrackerMesh::decodeGroupSecret(const char* input, uint8_t* out_secret, int&
     return false;
   }
 
+  // out_secret holds 32 bytes: a key is 16 or 32 bytes, nothing else is accepted.
   size_t in_len = strlen(input);
 
-  if (isHexString(input, in_len)) {
+  if (isHexString(input, in_len)) {   // 32 or 64 hex digits
     if (!hexToBytes(input, in_len, out_secret)) {
       return false;
     }
     out_len = (int)(in_len / 2);
   } else {
-    uint8_t decoded[64];
-    int decoded_len = decode_base64((unsigned char*)input, in_len, decoded);
-    if (!(decoded_len == 16 || decoded_len == 32 || decoded_len == 64)) {
+    // base64 of a 16/32-byte key (24/44 chars), or of its hex text (44/88 chars).
+    // Check the size before decoding: decode_base64() does not bound its output.
+    uint8_t decoded[66];
+    if (in_len > 88 || decode_base64_length((unsigned char*)input, in_len) > sizeof(decoded)) {
       return false;
     }
+    int decoded_len = decode_base64((unsigned char*)input, in_len, decoded);
 
     if ((decoded_len == 32 || decoded_len == 64) && isHexString((const char*)decoded, decoded_len)) {
       if (!hexToBytes((const char*)decoded, decoded_len, out_secret)) {
         return false;
       }
       out_len = decoded_len / 2;
-    } else {
+    } else if (decoded_len == 16 || decoded_len == 32) {
       memcpy(out_secret, decoded, decoded_len);
       out_len = decoded_len;
+    } else {
+      return false;   // includes a raw 64-byte value, which would not fit the secret
     }
   }
 

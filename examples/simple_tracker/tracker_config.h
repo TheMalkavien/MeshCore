@@ -64,6 +64,11 @@
   #define TRACKER_SERIAL_DEBUG 1
 #endif
 
+// Room a CLI reply may use, NUL included. Remote commands are answered from a
+// 169-byte buffer in SensorMesh (5-byte header + 3-byte reflected prefix + 160 chars + NUL):
+// every tracker reply must be written with this bound.
+#define TRACKER_CLI_REPLY_SIZE 161
+
 #ifndef TRACKER_CONFIG_PATH
   #define TRACKER_CONFIG_PATH "/tracker.cfg"
 #endif

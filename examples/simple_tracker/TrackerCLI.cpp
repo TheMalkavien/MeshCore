@@ -12,7 +12,7 @@ bool TrackerMesh::handleCustomCommand(uint32_t sender_timestamp, char* command, 
 
 bool TrackerMesh::handleTrackerStatusCommand(char* command, char* reply) {
   if (strcmp(command, "tracker") == 0 || strcmp(command, "tracker status") == 0) {
-    sprintf(reply,
+    snprintf(reply, TRACKER_CLI_REPLY_SIZE,
       "tracker: interval=%lus timeout=%lus sleep=%s fix=%s min_sats=%u min_age=%us group=%s extpower=%s",
       (unsigned long)_interval_secs,
       (unsigned long)_gps_timeout_secs,
@@ -26,12 +26,12 @@ bool TrackerMesh::handleTrackerStatusCommand(char* command, char* reply) {
   }
 
   if (strcmp(command, "tracker gps") == 0) {
-    formatGPSStatus(reply, 240);
+    formatGPSStatus(reply, TRACKER_CLI_REPLY_SIZE);
     return true;
   }
 
   if (strcmp(command, "tracker group") == 0) {
-    sprintf(reply, "group=%s psk=%s (%s) hash=%02X%02X%02X%02X",
+    snprintf(reply, TRACKER_CLI_REPLY_SIZE, "group=%s psk=%s (%s) hash=%02X%02X%02X%02X",
       _group_name,
       _group_psk,
       _group_psk_is_default ? "default" : "custom",
@@ -43,7 +43,7 @@ bool TrackerMesh::handleTrackerStatusCommand(char* command, char* reply) {
   }
 
   if (strcmp(command, "tracker extpower") == 0) {
-    sprintf(reply, "extpower: mode=%s usb=%s paused=%s",
+    snprintf(reply, TRACKER_CLI_REPLY_SIZE, "extpower: mode=%s usb=%s paused=%s",
       _ignore_external_power ? "ignore" : "pause",
       trackerPeripheralsIsExternalPowered() ? "on" : "off",
       _external_power_paused ? "yes" : "no");
@@ -69,7 +69,7 @@ bool TrackerMesh::handleTrackerConfigCommand(char* command, char* reply) {
   if (memcmp(command, "tracker timeout ", 16) == 0) {
     uint32_t secs = atoi(&command[16]);
     if (secs < 30 || secs > TRACKER_GPS_TIMEOUT_MAX_SECS) {
-      snprintf(reply, 80, "Error: timeout range is 30-%u seconds", (unsigned)TRACKER_GPS_TIMEOUT_MAX_SECS);
+      snprintf(reply, TRACKER_CLI_REPLY_SIZE, "Error: timeout range is 30-%u seconds", (unsigned)TRACKER_GPS_TIMEOUT_MAX_SECS);
     } else {
       _gps_timeout_secs = secs;
       persistTrackerConfig();
@@ -180,7 +180,7 @@ bool TrackerMesh::handleTrackerGroupCommand(char* command, char* reply) {
       persistTrackerConfig();
       strcpy(reply, "OK");
     } else {
-      strcpy(reply, "Error: invalid group key (base64 or hex 16/32 bytes)");
+      strcpy(reply, "Error: invalid group key (16 or 32 bytes, as base64 or hex)");
     }
     return true;
   }
