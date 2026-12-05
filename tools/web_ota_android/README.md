@@ -7,6 +7,14 @@ Application Android autonome équivalente à `tools/web_ota_otg/main.go` :
 - relaie sans modification les octets WebSocket vers la socket TCP du companion MeshCore ;
 - ouvre le sélecteur de fichiers Android pour les firmwares `.bin`, `.bin.gz` et `.uf2`.
 - garde l'écran allumé pendant que l'application est ouverte afin de ne pas interrompre une OTA.
+- écoute sur un **port local fixe** (`127.0.0.1:38417`, puis `38418` à `38421` s'il est pris) :
+  l'origine de la page reste la même d'un lancement à l'autre, donc les réglages mémorisés
+  et la restauration du companion après une OTA interrompue (`localStorage`) sont conservés.
+  Avec un port aléatoire, chaque lancement repartait d'un stockage vide.
+- n'accepte le WebSocket `/tcp` que depuis sa propre page (en-têtes `Origin` et `Host`
+  contrôlés), comme le pont Go : une autre application ou page du téléphone ne peut pas
+  s'en servir comme tunnel vers le réseau local. Un échec de connexion au companion
+  n'affiche qu'un message générique, le détail est dans le journal Android (`logcat`).
 
 Le téléphone et le companion doivent être sur le même réseau Wi-Fi. Dans l'application,
 indiquer l'adresse du companion, généralement `192.168.4.1:5000`, puis toucher
