@@ -353,6 +353,12 @@ void RadioLibWrapper::prepareForRadioConfig() {
 }
 
 bool RadioLibWrapper::setRxPowerSaving(bool enabled, uint32_t rx_us, uint32_t sleep_us) {
+  if (!applyRxPowerSaving(enabled, rx_us, sleep_us)) return false;
+  _rx_ps_explicit = true;   // the application owns the setting now: the build default stands down
+  return true;
+}
+
+bool RadioLibWrapper::applyRxPowerSaving(bool enabled, uint32_t rx_us, uint32_t sleep_us) {
   if (!isValidRxPowerSavingPeriod(rx_us) || !isValidRxPowerSavingPeriod(sleep_us)) return false;
   if (enabled && !supportsRxPowerSaving()) return false;
 
@@ -545,15 +551,19 @@ bool RadioLibWrapper::prepareForSleep() {
   return (state & STATE_INT_READY) != 0 || state != STATE_RX || _nf_calib_active;
 }
 
+// Build default for firmware that never configures RXPS itself, refitted to each new SF/BW.
+// It only holds until the application calls setRxPowerSaving(): after that the setting is
+// the application's (a user choice, `off` included) and setParams() must not undo it.
 void RadioLibWrapper::applyDefaultRxPowerSaving(uint8_t sf, float bw) {
 #if RX_POWERSAVING_BUILD_DEFAULT
+  if (_rx_ps_explicit) return;
   uint32_t rx_us, sleep_us;
   if (supportsRxPowerSaving() && calcRxPowerSavingLevel(
       RX_POWERSAVING_BALANCED_LEVEL, sf, bw, RX_POWERSAVING_PROFILE_PREAMBLE,
       &rx_us, &sleep_us, rxPowerSavingCaptureCostSymbols(), rxPowerSavingTransitionUs())) {
-    setRxPowerSaving(true, rx_us, sleep_us);
+    applyRxPowerSaving(true, rx_us, sleep_us);
   } else {
-    setRxPowerSaving(false, RX_POWERSAVING_DEFAULT_RX_US, RX_POWERSAVING_DEFAULT_SLEEP_US);
+    applyRxPowerSaving(false, RX_POWERSAVING_DEFAULT_RX_US, RX_POWERSAVING_DEFAULT_SLEEP_US);
   }
 #else
   (void)sf; (void)bw;

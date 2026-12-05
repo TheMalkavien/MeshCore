@@ -30,6 +30,7 @@ protected:
 
   bool _rx_ps_enabled;
   bool _rx_ps_armed;
+  bool _rx_ps_explicit = false;   // set through setRxPowerSaving(): the build default no longer applies
   uint32_t _rx_ps_rx_us;
   uint32_t _rx_ps_sleep_us;
   uint32_t _rx_ps_eff_rx_us;      // periods the driver actually armed with
@@ -48,6 +49,7 @@ protected:
   void requestRestartRecv();
   bool isPacketPendingOrReceiving();
   void prepareForRadioConfig();
+  bool applyRxPowerSaving(bool enabled, uint32_t rx_us, uint32_t sleep_us);
   void sampleNoiseFloorOnce();
   void startFloorBatch();
   bool publishNoiseFloor();
