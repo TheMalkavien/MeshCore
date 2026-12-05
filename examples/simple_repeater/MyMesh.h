@@ -105,6 +105,86 @@ struct PendingPing {
   int8_t local_snr;          // multiplied by 4
 };
 
+#define TRACE_MIN_PREFIX_SIZE        2   // bytes: shortest target prefix 'trace' accepts
+#define TRACE_NODE_HASH_SIZE         6   // bytes of the target's pubkey shown in the report
+#define TRACE_DISCOVERY_PROBES       3
+#define TRACE_MAX_RESULTS            TRACE_DISCOVERY_PROBES
+#define TRACE_TRANSIENT_PEER_INDEX  -1
+#define TRACE_LINE_MAX             120   // one report line; fits a CLI reply with its prefix
+
+#define TRACE_PHASE_IDLE        0
+#define TRACE_PHASE_PROBE       1   // flood discovery probes are being sent/collected
+#define TRACE_PHASE_REPORT      2   // result lines are being emitted, one at a time
+
+#define TRACE_FAIL_NONE         0
+#define TRACE_FAIL_NO_ROUTE     1   // no authenticated PATH response arrived during the window
+#define TRACE_FAIL_POOL         2
+#define TRACE_FAIL_TX           3   // local radio queue timeout or physical send failure
+
+// One unique blank-login flood probe. The encrypted payload hash identifies the queued
+// packet; the PATH response itself does not reflect the request tag.
+struct TraceProbeRec {
+  uint8_t packet_hash[MAX_HASH_SIZE];
+  uint8_t response_hash[MAX_HASH_SIZE];
+  unsigned long expires_at;
+  bool active;
+  bool transmitted;              // expires_at is armed by logTx(), not at queue time
+  bool response_seen;            // rejects the same PATH again after seen-table eviction
+};
+
+// One real request/response path pair. Both path_len values use MeshCore's packed
+// descriptor (hash size in the top 2 bits, hash count in the low 6: never a byte count),
+// and the byte arrays hold relay hashes only (neither endpoint).
+struct TraceResult {
+  uint8_t out_path_len;
+  uint8_t out_path[MAX_PATH_SIZE];
+  uint8_t back_path_len;
+  uint8_t back_path[MAX_PATH_SIZE];
+  uint8_t replies;
+  int8_t last_snr;               // x4, final response link into this node
+};
+
+// A trace session discovers routes without knowing any relay in advance. Three standard
+// blank-login ANON_REQ floods each provoke a PATH on a compatible target. Every PATH embeds
+// the request's outward path, and its own packet path supplies the observed return.
+// Like a ping session it is fully asynchronous, driven from loop().
+struct PendingTrace {
+  bool session_active;
+  uint8_t phase;                 // TRACE_PHASE_*
+  uint8_t fail;                  // TRACE_FAIL_*, when the session ends without a result
+  bool stopped;                  // cut short by 'trace stop'
+  AsyncCliOwner owner;
+  mesh::Identity target;
+  uint8_t target_secret[PUB_KEY_SIZE];
+
+  TraceResult results[TRACE_MAX_RESULTS];
+  uint8_t routes_found;
+  uint8_t responses_received;
+
+  // --- three unique flood probes, paced from actual radio transmission ---
+  uint8_t next_probe;
+  uint8_t probes_sent;
+  unsigned long next_probe_at;
+  unsigned long deadline;        // when the last probe still in flight gives up
+  bool has_deadline;             // deadline may legitimately equal zero at millis() wrap
+  unsigned long hard_deadline;   // bounds queue congestion and the complete probe phase
+  bool tx_pending;               // exactly one discovery probe is queued but not yet transmitted
+  TraceProbeRec sent[TRACE_DISCOVERY_PROBES];
+  uint8_t sent_count;
+  uint8_t pool_misses;
+  uint8_t tx_failures;
+  unsigned long started_at;
+  uint32_t elapsed_ms;           // frozen when probing ends; excludes the paced report
+
+  // --- report; lines are generated from results[] and, to a remote owner, paced and
+  //     retried on pool pressure ---
+  uint8_t report_candidate;
+  uint8_t report_part;
+  uint8_t report_path_pos;
+  unsigned long next_report_at;
+  unsigned long report_deadline;
+};
+
 #ifndef FIRMWARE_BUILD_DATE
   #define FIRMWARE_BUILD_DATE   "3 Dec 2026"
 #endif
@@ -165,13 +245,15 @@ class MyMesh : public mesh::Mesh, public CommonCLICallbacks {
   NeighbourInfo neighbours[MAX_NEIGHBOURS];
 #endif
   PendingPing pending_ping;
+  PendingTrace pending_trace;
   CayenneLPP telemetry;
   unsigned long set_radio_at, revert_radio_at;
   float pending_freq;
   float pending_bw;
   uint8_t pending_sf;
   uint8_t pending_cr;
-  int  matching_peer_indexes[MAX_CLIENTS];
+  // One extra slot lets a full-key trace target act as a transient peer without changing the ACL.
+  int  matching_peer_indexes[MAX_CLIENTS + 1];
   // Set for the duration of a remote admin CLI command, so a command that replies
   // asynchronously (eg. 'ping') knows who to send its later datagrams to.
   ClientInfo* active_cli_client;
@@ -192,7 +274,7 @@ class MyMesh : public mesh::Mesh, public CommonCLICallbacks {
 #endif
 
   void putNeighbour(const mesh::Identity& id, uint32_t timestamp, float snr);
-  bool resolvePingTarget(const char* destination, mesh::Identity& target, char* error_reply);
+  bool resolveNodeTarget(const char* destination, mesh::Identity& target, char* error_reply, bool for_trace);
   void captureCliOwner(AsyncCliOwner& owner, bool reply_remote, const char* cli_prefix);
   int sendAsyncCliLine(const AsyncCliOwner& owner, const char* text);
   bool startPingSession(const mesh::Identity& target, uint16_t count, bool reply_remote, const char* cli_prefix, char* error_reply);
@@ -205,6 +287,21 @@ class MyMesh : public mesh::Mesh, public CommonCLICallbacks {
   void writeLocalReply(void (*sink)(const char* reply), const char* line);
   void formatPingLine(char* out) const;
   void formatPingSummary(char* out) const;
+  bool startTraceSession(const mesh::Identity& target, bool reply_remote, const char* cli_prefix, char* reply);
+  mesh::Packet* createTraceDiscoveryProbe(uint32_t tag);
+  bool isPendingTraceProbe(const mesh::Packet* packet, bool unsent_only) const;
+  void recordTraceResponse(mesh::Packet* packet, const uint8_t* out_path, uint8_t out_path_len);
+  void driveTrace();
+  void sendNextTraceProbe();
+  void noteTraceTx(mesh::Packet* packet, bool success);
+  void cancelPendingTraceTx();
+  void finishTrace();
+  void formatTraceRouteHeader(char* out, size_t out_sz, const TraceResult& result, uint8_t route_no) const;
+  uint8_t formatTracePathChunk(char* out, size_t out_sz, const TraceResult& result, bool back, uint8_t start) const;
+  void formatTraceSummary(char* out, size_t out_sz) const;
+  bool sendNextTraceReportLine();
+  void stopTraceSession();
+  void endTraceSession();
   void trackFloodForward(const mesh::Packet* pkt, mesh::DispatcherAction action);
   void markFloodHeard(const mesh::Packet* pkt);
   void markFloodSent(const mesh::Packet* pkt);
@@ -364,7 +461,7 @@ public:
   bool hasPendingWork() const;
 
   // Selects the local console (other than Serial) that the next handleCommand() comes
-  // from, so a command replying asynchronously (eg. 'ping') writes back to it. NULL = Serial.
+  // from, so a command replying asynchronously ('ping', 'trace') writes back to it. NULL = Serial.
   void setLocalReplySink(void (*sink)(const char* reply)) { _local_reply_sink = sink; }
 
   bool setRxBoostedGain(bool enable) override;
