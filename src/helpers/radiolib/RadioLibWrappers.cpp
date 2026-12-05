@@ -16,8 +16,6 @@
 #define NF_CALIB_INTERVAL_MS 60000UL
 #define NF_CALIB_TIMEOUT_MS 5000UL
 #define NF_CALIB_SETTLE_MS 20UL
-#define NF_CALIB_SAMPLE_INTERVAL_MS 1UL
-#define NF_CALIB_MAX_SAMPLE_ATTEMPTS (NUM_NOISE_FLOOR_SAMPLES * 4U)
 
 static volatile uint8_t state = STATE_IDLE;
 static RadioLibWrapper* g_wrapper_for_sleep = nullptr;
@@ -154,53 +152,30 @@ void RadioLibWrapper::resetAGC() {
   // make sure we're not mid-receive or mid-transmit of a packet
   if (isPacketPendingOrReceiving() || state == STATE_TX_WAIT) return;
 
+  // Duty-cycled receiver (or one already out of the duty cycle for a calibration)?
+  const bool duty_cycled = _rx_ps_armed || _nf_calib_active;
   if (_rx_ps_armed) stopReceiveDutyCycle();
 
   doResetAGC();
-  state = STATE_IDLE;
+  state = STATE_IDLE;   // trigger a startReceive()
 
-  // Recalibrate synchronously so callers never observe the temporary zero
-  // used to bypass a stale sampling threshold after an AGC reset.
-  const int16_t previous_noise_floor = _noise_floor;
+  if (duty_cycled) {
+    // Nothing samples in the background in this mode, so the floor has to be re-measured
+    // on purpose. Run the RXPS calibration now instead of blocking here: it keeps the radio
+    // in continuous RX, samples from loop(), publishes only a batch of at least
+    // MIN_NOISE_FLOOR_SAMPLES and then re-arms the duty cycle. Unfiltered, for the reason
+    // given below; the published floor stays in place until the new one replaces it.
+    _floor_unfiltered = true;
+    beginNoiseFloorCalib(millis());
+    return;
+  }
+
+  // Reset noise floor sampling so it reconverges from scratch.
+  // Without this, a stuck _noise_floor of -120 makes the sampling threshold
+  // too low (-106) to accept normal samples (~-105), self-reinforcing the
+  // stuck value even after the receiver has recovered.
   _noise_floor = 0;
-  _num_floor_samples = 0;
-  _floor_sample_sum = 0;
-
-  _nf_calib_active = true;  // force startReceiveMode() into continuous RX
-  bool packet_in_progress = false;
-  int16_t err = startReceiveMode();
-  if (err == RADIOLIB_ERR_NONE) {
-    state = STATE_RX;
-    delay(NF_CALIB_SETTLE_MS);
-
-    uint16_t sample_attempts = 0;
-    while (_num_floor_samples < NUM_NOISE_FLOOR_SAMPLES &&
-           sample_attempts++ < NF_CALIB_MAX_SAMPLE_ATTEMPTS) {
-      if (isPacketPendingOrReceiving()) {
-        packet_in_progress = true;
-        break;
-      }
-      sampleNoiseFloorOnce();
-      if (_num_floor_samples < NUM_NOISE_FLOOR_SAMPLES) {
-        delay(NF_CALIB_SAMPLE_INTERVAL_MS);
-      }
-    }
-  }
-
-  if (!publishNoiseFloor()) {
-    _noise_floor = previous_noise_floor;
-    _num_floor_samples = 0;
-    _floor_sample_sum = 0;
-  }
-
-  _nf_calib_active = false;
-  _nf_last_calib = millis();
-
-  // A frame can start after resetAGC()'s initial idle check. Keep continuous
-  // RX alive until recvRaw() consumes it; restarting RX here would abort a
-  // frame that is between preamble detection and RX_DONE.
-  if (!packet_in_progress) packet_in_progress = isPacketPendingOrReceiving();
-  if (!packet_in_progress) requestRestartRecv();
+  startFloorBatch();
 }
 
 void RadioLibWrapper::sampleNoiseFloorOnce() {
@@ -239,13 +214,19 @@ void RadioLibWrapper::noiseFloorCalibCheck() {
   } else if (_rx_ps_enabled && _rx_ps_armed && state == STATE_RX &&
              (_nf_last_calib == 0 || now - _nf_last_calib >= NF_CALIB_INTERVAL_MS) &&
              !isPacketPendingOrReceiving()) {
-    _nf_calib_active = true;
-    _nf_calib_deadline = now + NF_CALIB_TIMEOUT_MS;
-    _nf_sample_from = now + NF_CALIB_SETTLE_MS;
-    _num_floor_samples = 0;
-    _floor_sample_sum = 0;
+    beginNoiseFloorCalib(now);
     if (!isPacketPendingOrReceiving()) requestRestartRecv();
   }
+}
+
+// Opens a calibration window: the next RX start is continuous (see startReceiveMode()),
+// loop() samples into a fresh batch after the settle time, and endNoiseFloorCalib()
+// publishes it and hands the receiver back to the duty cycle.
+void RadioLibWrapper::beginNoiseFloorCalib(unsigned long now) {
+  _nf_calib_active = true;
+  _nf_calib_deadline = now + NF_CALIB_TIMEOUT_MS;
+  _nf_sample_from = now + NF_CALIB_SETTLE_MS;
+  startFloorBatch();
 }
 
 void RadioLibWrapper::endNoiseFloorCalib(unsigned long now) {
