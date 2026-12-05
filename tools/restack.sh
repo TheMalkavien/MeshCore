@@ -7,6 +7,7 @@
 #   ./tools/restack.sh sync        fast-forward the local mirror branch (dev) to upstream
 #   ./tools/restack.sh rebase      sync, then restack every branch onto its parent
 #   ./tools/restack.sh integrate   regenerate the integration branch from the stack
+#                                  (--continue / --abort after a merge conflict)
 #   ./tools/restack.sh push        force-push the whole set to origin, plus dev (asks first)
 #   ./tools/restack.sh all         rebase, then integrate - never push
 #   ./tools/restack.sh order       print the merge order, one per line (used by CI)
@@ -26,8 +27,17 @@ set -euo pipefail
 # file pulled out from under it mid-run.
 if [ -z "${RESTACK_DETACHED:-}" ]; then
   _copy=$(mktemp); cat "$0" > "$_copy"
-  RESTACK_DETACHED=1 exec bash "$_copy" "$@"
+  RESTACK_DETACHED=1 RESTACK_COPY="$_copy" exec bash "$_copy" "$@"
 fi
+
+# Removes what a run leaves behind, however it ends: the copy it runs from, and
+# the scratch worktree 'check' merges in.
+_check_worktree=""
+_cleanup() {
+  [ -z "$_check_worktree" ] || git worktree remove --force "$_check_worktree" 2>/dev/null || true
+  [ -z "${RESTACK_COPY:-}" ] || rm -f "$RESTACK_COPY" 2>/dev/null || true
+}
+trap _cleanup EXIT
 
 BASE=upstream/dev
 
@@ -157,11 +167,55 @@ do_sync() {
   ok "$MIRROR" "$old -> $(git rev-parse --short "$MIRROR") (+$behind)"
 }
 
-record_refs() {
-  say "current tips (recover with: git branch -f <branch> <sha>)"
-  for b in "${MERGE_ORDER[@]}"; do
+# Saves the given branches under refs/restack/backup/<stamp>/, so a run that goes
+# wrong can be undone without digging through the reflog. Refs, not branches:
+# they stay out of 'git branch' and are never pushed. The oldest sets are pruned.
+backup_refs() {
+  local stamp b
+  stamp=$(date +%Y%m%d-%H%M%S)
+  say "backup of the current tips: refs/restack/backup/$stamp/"
+  for b in "$@"; do
+    git rev-parse --verify --quiet "$b" >/dev/null || continue
+    git update-ref "refs/restack/backup/$stamp/$b" "$b"
     printf '  %-34s %s\n' "$b" "$(git rev-parse --short "$b")"
   done
+  echo "  restore one with: git branch -f <branch> refs/restack/backup/$stamp/<branch>"
+  echo "  (for a branch checked out somewhere: git reset --hard <that ref>, in its worktree)"
+
+  local keep=${RESTACK_KEEP_BACKUPS:-10} old
+  git for-each-ref --format='%(refname)' refs/restack/backup | cut -d/ -f4 | sort -u |
+    head -n -"$keep" | while read -r old; do
+      git for-each-ref --format='delete %(refname)' "refs/restack/backup/$old/" | git update-ref --stdin
+    done
+}
+
+# refs/restack/base/<branch> remembers the commit a branch's own commits start
+# from: its parent's tip, as of the last time this script placed it. It is what
+# lets a run be repeated after it stopped half-way, and what catches a parent
+# amended since - two cases where 'git merge-base <parent> <branch>' falls back
+# below the parent's old tip and would replay the parent's commits onto the child.
+base_ref() { echo "refs/restack/base/$1"; }
+
+# Prints the commit <branch>'s own commits start from. Of the remembered base and
+# the plain merge base, takes whichever is still in the branch's history and
+# leaves it the fewest commits: the remembered one wins when the parent has moved
+# away, the merge base wins when the branch was re-placed by hand.
+find_old_base() {
+  local b=$1 p=$2 best="" best_n=0 c n
+  for c in "$(git merge-base "$p" "$b")" \
+           "$(git rev-parse --verify --quiet "$(base_ref "$b")^{commit}" || true)"; do
+    [ -n "$c" ] || continue
+    git merge-base --is-ancestor "$c" "$b" || continue
+    n=$(git rev-list --count "$c..$b")
+    if [ -z "$best" ] || [ "$n" -lt "$best_n" ]; then best=$c; best_n=$n; fi
+  done
+  echo "$best"
+}
+
+# True when <dir> has a rebase stopped half-way.
+in_rebase() {
+  [ -d "$(git -C "$1" rev-parse --path-format=absolute --git-path rebase-merge)" ] ||
+  [ -d "$(git -C "$1" rev-parse --path-format=absolute --git-path rebase-apply)" ]
 }
 
 # A branch owns a fixed number of commits above its parent. A restack replays them;
@@ -179,9 +233,31 @@ count_own_commits() {
 
 do_rebase() {
   require_clean_tree
-  record_refs
-  local before
-  before=$(count_own_commits)
+  local here orig entry b p owner
+  here=$(git rev-parse --show-toplevel)
+  orig=$(git symbolic-ref --quiet --short HEAD || git rev-parse HEAD)
+
+  # A branch checked out in another worktree is rebased over there - git refuses
+  # to move it from here. Check every tree involved before anything moves.
+  if in_rebase "$here"; then
+    echo "a rebase is still in progress here - finish it (git rebase --continue) or abort it first" >&2
+    exit 1
+  fi
+  for entry in "${STACK[@]}"; do
+    b=$(branch_of "$entry"); owner=$(worktree_of "$b")
+    [ -n "$owner" ] || continue
+    if in_rebase "$owner"; then
+      echo "$b: a rebase is still in progress in $owner - finish or abort it first" >&2
+      exit 1
+    fi
+    if ! git -C "$owner" diff --quiet || ! git -C "$owner" diff --cached --quiet; then
+      echo "$b is checked out in $owner, which has uncommitted changes" >&2
+      echo "commit or stash them there first" >&2
+      exit 1
+    fi
+  done
+
+  backup_refs "${MERGE_ORDER[@]}"
   git fetch upstream --quiet
   do_sync
 
@@ -191,18 +267,31 @@ do_rebase() {
   # - and silently replays the PARENT's commits a second time on top of the
   # already-rebased parent. Capturing the bases up front and rebasing with
   # --onto replays only the commits each branch actually owns.
+  #
+  # They are also written to refs/restack/base/ before anything moves, so that a
+  # run interrupted by a conflict can simply be started again: the branches it
+  # had not reached yet still find their real base there.
   local -A old_base
-  local entry b p
+  local before=""
   for entry in "${STACK[@]}"; do
     b=$(branch_of "$entry"); p=$(parent_of "$entry")
-    old_base[$b]=$(git merge-base "$p" "$b")
+    old_base[$b]=$(find_old_base "$b" "$p")
+    before+="$b $(git rev-list --count "${old_base[$b]}..$b")"$'\n'
+  done
+  before=${before%$'\n'}
+  for entry in "${STACK[@]}"; do
+    b=$(branch_of "$entry")
+    git update-ref "$(base_ref "$b")" "${old_base[$b]}"
   done
 
   say "restacking onto $(git rev-parse --short $BASE)"
+  local log dir own rc
+  log=$(mktemp)
   for entry in "${STACK[@]}"; do
     b=$(branch_of "$entry"); p=$(parent_of "$entry")
+    own=$(git rev-list --count "${old_base[$b]}..$b")
     if [ "$(git rev-parse "${old_base[$b]}")" = "$(git rev-parse "$p")" ]; then
-      ok "$b" "already on $p"
+      ok "$b" "already on $p ($own own)"
       continue
     fi
     # Both settings are forced off regardless of local config:
@@ -212,16 +301,39 @@ do_rebase() {
     #    the replayed range. This script places every branch explicitly with
     #    --onto; letting git also move them implicitly is how sibling branches
     #    end up carrying each other's commits.
-    if git -c rerere.autoupdate=false -c rebase.updateRefs=false \
-           rebase --onto "$p" "${old_base[$b]}" "$b" >/dev/null 2>&1; then
-      ok "$b" "onto $p"
+    owner=$(worktree_of "$b"); dir=${owner:-$here}
+    if [ -n "$owner" ]; then
+      # HEAD is $b over there, so the branch argument is left out.
+      git -C "$owner" -c rerere.autoupdate=false -c rebase.updateRefs=false \
+          rebase --onto "$p" "${old_base[$b]}" >"$log" 2>&1 && rc=0 || rc=$?
     else
-      bad "$b" "conflict - resolve, then: git rebase --continue"
+      git -c rerere.autoupdate=false -c rebase.updateRefs=false \
+          rebase --onto "$p" "${old_base[$b]}" "$b" >"$log" 2>&1 && rc=0 || rc=$?
+    fi
+    if [ "$rc" -eq 0 ]; then
+      git update-ref "$(base_ref "$b")" "$(git rev-parse "$p")"
+      ok "$b" "onto $p ($own own)${owner:+ - in $owner}"
+    elif in_rebase "$dir"; then
+      bad "$b" "conflict"
+      git -C "$dir" status --short | grep -E '^(UU|AA|DU|UD)' || true
       echo
-      git status --short | grep -E '^(UU|AA|DU|UD)' || true
+      echo "  In $dir:"
+      echo "    resolve, 'git add', 'git rebase --continue' - then run 'restack.sh rebase' again."
+      echo "    The branches after this one are untouched and pick up from where it stopped."
+      echo "    To give up on this branch instead: git rebase --abort"
+      rm -f "$log"
+      exit 1
+    else
+      # Not a conflict: git refused to start. Say why, rather than guess.
+      bad "$b" "git refused to rebase"
+      sed 's/^/    /' "$log"
+      rm -f "$log"
       exit 1
     fi
   done
+  rm -f "$log"
+  # Leave this worktree where it was, not on whichever branch was replayed last.
+  git checkout --quiet "$orig"
 
   local after
   after=$(count_own_commits)
@@ -233,16 +345,55 @@ do_rebase() {
     echo
     echo "  A restack replays a branch's own commits; it never changes their number."
     echo "  A parent's commits have been duplicated onto a child. Do NOT integrate."
-    echo "  Recover with the tips printed above, then check 'git config rebase.updateRefs'."
+    echo "  Recover from the backup refs printed above, then check 'git config rebase.updateRefs'."
     exit 1
   fi
 }
 
 # Rebuilds the integration branch on a detached HEAD, so a failure leaves the real
 # branch untouched.
+#
+# A conflict stops it in the middle of a merge, on that detached HEAD. Starting
+# over would hit the same conflict again, so the run is resumable instead:
+#   integrate --continue   after resolving and committing the merge
+#   integrate --abort      drop the half-built result and go back
+# The state lives in this worktree's git dir, next to a copy of this script -
+# tools/restack.sh does not exist in the half-merged tree until the last merge.
 do_integrate() {
+  local mode=${1:-} state script
+  state=$(git rev-parse --path-format=absolute --git-path restack-integrate)
+  script=$(git rev-parse --path-format=absolute --git-path restack.sh)
+
+  if [ "$mode" = "--abort" ]; then
+    [ -f "$state" ] || { echo "no interrupted integrate in this worktree" >&2; exit 1; }
+    ! git rev-parse --verify --quiet MERGE_HEAD >/dev/null || git merge --abort
+    require_clean_tree
+    git checkout --quiet "$(sed -n 1p "$state")"
+    rm -f "$state" "$script"
+    echo "  integrate dropped; $INTEGRATION was never touched"
+    return 0
+  fi
+
+  if [ "$mode" = "--continue" ]; then
+    [ -f "$state" ] || { echo "no interrupted integrate in this worktree" >&2; exit 1; }
+    if git rev-parse --verify --quiet MERGE_HEAD >/dev/null; then
+      echo "the merge is not finished - resolve, 'git add', 'git commit', then --continue" >&2
+      exit 1
+    fi
+    if git symbolic-ref --quiet HEAD >/dev/null ||
+       ! git merge-base --is-ancestor "$(sed -n 2p "$state")" HEAD; then
+      echo "HEAD is no longer the half-built integration - use 'integrate --abort' and start over" >&2
+      exit 1
+    fi
+  elif [ -f "$state" ]; then
+    echo "an earlier integrate stopped on a conflict in this worktree." >&2
+    echo "  bash \"$script\" integrate --continue    (after resolving and committing)" >&2
+    echo "  bash \"$script\" integrate --abort       (to drop it)" >&2
+    exit 1
+  fi
   require_clean_tree
-  if git rev-parse --verify --quiet "$INTEGRATION" >/dev/null; then
+
+  if [ "$mode" != "--continue" ] && git rev-parse --verify --quiet "$INTEGRATION" >/dev/null; then
     say "about to REWRITE $INTEGRATION"
     printf '  %s is at %s (%s)\n' "$INTEGRATION" \
       "$(git rev-parse --short "$INTEGRATION")" \
@@ -259,26 +410,47 @@ do_integrate() {
     echo "commit or stash them there first" >&2
     exit 1
   fi
-  orig=$(git symbolic-ref --quiet --short HEAD || git rev-parse HEAD)
-  # Build on a detached HEAD: a named scratch branch, left behind by an
-  # interrupted run, would block every later one.
-  git checkout --quiet --detach "$BASE"
+  if [ "$mode" = "--continue" ]; then
+    orig=$(sed -n 1p "$state")
+    say "resuming the merge of ${#MERGE_ORDER[@]} branches"
+  else
+    orig=$(git symbolic-ref --quiet --short HEAD || git rev-parse HEAD)
+    # The stack is merged as it stands. If the base has moved since the last
+    # 'rebase' (a 'check' fetches too), say so: the result is still a valid
+    # merge, but not the one a restack would give.
+    if ! git merge-base --is-ancestor "$BASE" "${MERGE_ORDER[0]}"; then
+      echo "  NOTE: ${MERGE_ORDER[0]} is not on the current $BASE - run 'rebase' first for a restacked result."
+    fi
+    # Build on a detached HEAD: a named scratch branch, left behind by an
+    # interrupted run, would block every later one.
+    git checkout --quiet --detach "$BASE"
+    say "merging ${#MERGE_ORDER[@]} branches onto $(git rev-parse --short $BASE)"
+  fi
 
-  say "merging ${#MERGE_ORDER[@]} branches onto $(git rev-parse --short $BASE)"
   for b in "${MERGE_ORDER[@]}"; do
-    if git -c rerere.autoupdate=false merge --no-edit --no-ff "$b" >/dev/null 2>&1; then
+    if git merge-base --is-ancestor "$b" HEAD; then
+      ok "$b" "already merged"
+    elif git -c rerere.autoupdate=false merge --no-edit --no-ff "$b" >/dev/null 2>&1; then
       ok "$b"
     else
       bad "$b" "conflict"
       git diff --diff-filter=U --name-only | sed 's/^/    /'
+      printf '%s\n%s\n' "$orig" "$(git rev-parse "$BASE")" > "$state"
+      cat "$0" > "$script"
       echo
-      echo "resolve, 'git commit', then re-run - or 'git merge --abort' and fix the branch" >&2
+      echo "  $INTEGRATION is untouched. This worktree is left in the middle of the merge."
+      echo "  Resolve, 'git add', 'git commit', then:"
+      echo "    bash \"$script\" integrate --continue"
+      echo "  or drop it (and fix the branch instead):"
+      echo "    bash \"$script\" integrate --abort"
       exit 1
     fi
   done
+  rm -f "$state" "$script"
 
   local result
   result=$(git rev-parse HEAD)
+  backup_refs "$INTEGRATION"
   if [ -n "$owner" ]; then
     git -C "$owner" checkout --quiet -B "$INTEGRATION" "$result"
     git checkout --quiet "$orig"
@@ -349,7 +521,13 @@ do_push() {
   echo "  It also cannot tell whether you have BUILT the integration. If you have not, stop."
   echo
   confirm "push?"
-  git push --force-with-lease origin "${refs[@]}"
+  # --force-with-lease alone protects nothing here: the fetch above has just
+  # moved origin/* to whatever is on the remote, so the lease always holds.
+  # --force-if-includes adds the real test - the remote tip must be something
+  # this clone has already had in the branch (its reflog), i.e. a commit pushed
+  # from another machine and never integrated here makes the push fail.
+  # --atomic: all of the set or none, never a half-published stack.
+  git push --atomic --force-with-lease --force-if-includes origin "${refs[@]}"
   [ "$push_mirror" -eq 0 ] || git push origin "$MIRROR"
 }
 
@@ -366,15 +544,15 @@ do_check() {
   done
 
   say "merge dry-run onto $(git rev-parse --short $BASE)"
-  local head
-  head=$(git rev-parse HEAD)
   local worktree
   worktree=$(mktemp -d)
   git worktree add --quiet --detach "$worktree" "$BASE"
+  _check_worktree=$worktree   # removed by the EXIT trap, also on Ctrl-C
   (
     cd "$worktree"
     for b in "${MERGE_ORDER[@]}"; do
-      if git merge --no-edit --no-ff "$b" >/dev/null 2>&1; then
+      # Same rerere setting as 'integrate', so both stop at the same place.
+      if git -c rerere.autoupdate=false merge --no-edit --no-ff "$b" >/dev/null 2>&1; then
         ok "$b"
       else
         bad "$b" "would conflict"
@@ -383,18 +561,40 @@ do_check() {
         exit 1
       fi
     done
-  ) || { git worktree remove --force "$worktree"; exit 1; }
-  git worktree remove --force "$worktree"
+  ) || exit 1
+  git worktree remove --force "$worktree"; _check_worktree=""
   echo
   echo "  clean - but rerere may have replayed a stale resolution. Build before trusting it."
 }
+
+# STACK and MERGE_ORDER are two hand-kept lists of the same branches. A branch
+# in only one of them is either never restacked or never merged, silently.
+check_lists() {
+  local entry b p m found seen=" $BASE "
+  for entry in "${STACK[@]}"; do
+    b=$(branch_of "$entry"); p=$(parent_of "$entry")
+    case "$seen" in *" $p "*) ;; *)
+      echo "STACK: $b is listed before its parent $p" >&2; exit 1 ;;
+    esac
+    seen+="$b "
+    found=0
+    for m in "${MERGE_ORDER[@]}"; do [ "$m" != "$b" ] || found=1; done
+    [ "$found" -eq 1 ] || { echo "$b is in STACK but not in MERGE_ORDER" >&2; exit 1; }
+  done
+  for m in "${MERGE_ORDER[@]}"; do
+    case "$seen" in *" $m "*) ;; *)
+      echo "$m is in MERGE_ORDER but not in STACK" >&2; exit 1 ;;
+    esac
+  done
+}
+check_lists
 
 case "${1:-check}" in
   order)     printf '%s\n' "${MERGE_ORDER[@]}" ;;   # for CI - see stack-check.yml
   check)     do_check ;;
   sync)      git fetch upstream --quiet; do_sync ;;
   rebase)    do_rebase ;;
-  integrate) do_integrate ;;
+  integrate) do_integrate "${2:-}" ;;
   push)      do_push ;;
   all)       do_rebase; do_integrate ;;   # deliberately no push - see do_push()
   *)         sed -n '3,20p' "$0"; exit 1 ;;
