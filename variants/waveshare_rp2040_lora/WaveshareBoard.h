@@ -48,6 +48,9 @@ protected:
 public:
   void begin();
   void sleep(uint32_t secs) override;
+#if defined(ARDUINO_ARCH_RP2040) && defined(MLK_RP2040_LOWPOWER)
+  bool hasIdleSleepProfile() const override { return true; }
+#endif
   uint8_t getStartupReason() const override { return startup_reason; }
 
   void attachDynamicPrefs(KeyValueStore* prefs) { }  // no-op
