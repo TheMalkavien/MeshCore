@@ -120,17 +120,100 @@ static const char* skipCommandSpaces(const char* p) {
   return p;
 }
 
-// True for the CLI commands that belong to an OTA transfer, so the reply/ACK
-// delays above can be applied to them and only them.
-static bool isOtaCLICommand(const char* command) {
-  if (command == NULL) return false;
-  const char* p = skipCommandSpaces(command);
-  p += CommonCLI::getCommandPrefixLen(p);   // same prefix rule handleCommand() strips
-  p = skipCommandSpaces(p);
+// Binary transport opcodes MyMesh needs to tell apart (payload[1] of a
+// REQ_TYPE_OTA_BINARY request). The full set lives in the board controllers.
+#define OTA_BIN_OP_START   1
+#define OTA_BIN_OP_WRITE   3
+#define OTA_BIN_OP_END     4
+#define OTA_BIN_OP_STATUS  5
 
-  if (memcmp(p, "start ota", 9) == 0 && (p[9] == 0 || p[9] == ' ')) return true;
-  if (memcmp(p, "ota", 3) == 0 && (p[3] == 0 || p[3] == ' ')) return true;
-  return false;
+// New reply, safe for older clients: they treat anything starting with "Err" as
+// a failure.
+#define OTA_BUSY_REPLY  "Err - OTA busy"
+
+enum OtaCliKind : uint8_t {
+  OTA_CLI_NONE = 0,   // not an OTA command
+  OTA_CLI_START,      // 'start ota'
+  OTA_CLI_STATUS,     // 'ota status': read-only
+  OTA_CLI_END,        // 'ota end'
+  OTA_CLI_OTHER       // any other 'ota ...'
+};
+
+static bool isCliWord(const char* p, const char* word) {
+  size_t n = strlen(word);
+  return strncmp(p, word, n) == 0 && (p[n] == 0 || p[n] == ' ');
+}
+
+// The one place that decides what an OTA CLI command is: exactly 'start ota' and
+// 'ota [<sub-command> ...]', the same two CommonCLI::handleCommand() executes.
+// Accepts the raw text as received (leading spaces, optional '<hex>|' prefix) or
+// the already stripped command: the prefix is measured by the same rule
+// handleCommand() strips it with, never assumed to be a fixed width.
+static OtaCliKind classifyOtaCommand(const char* command) {
+  if (command == NULL) return OTA_CLI_NONE;
+  const char* p = skipCommandSpaces(command);
+  p += CommonCLI::getCommandPrefixLen(p);
+
+  // strncmp, not memcmp: the text can be shorter than the word compared against.
+  if (isCliWord(p, "start ota")) return OTA_CLI_START;
+  if (!isCliWord(p, "ota")) return OTA_CLI_NONE;   // 'otaxyz' is not ours
+
+  p = skipCommandSpaces(p + 3);
+  if (isCliWord(p, "status")) return OTA_CLI_STATUS;
+  if (isCliWord(p, "end")) return OTA_CLI_END;
+  return OTA_CLI_OTHER;
+}
+
+// A temporary preset moves the node off the shared mesh channel, where the only
+// other station is the OTA client, silent while it waits for a reply. On the
+// normal preset the mesh keeps its standard channel-access behaviour, even
+// during an update.
+bool MyMesh::otaOwnsChannel() const {
+  return tempRadioApplied() && board.isOTASessionActive();
+}
+
+void MyMesh::noteOtaTraffic() {
+  if (temp_radio_ota_quiet_since) temp_radio_ota_quiet_since = millis() | 1;
+
+  // A transfer can outlast the 'tempradio' timeout it was started with; reverting
+  // the radio in the middle of it strands both ends. While a session is being fed,
+  // keep the preset for at least the idle window past this packet - never longer,
+  // so a client that goes away still gets the node back on its normal channel.
+  if (tempRadioApplied() && board.isOTASessionActive()) {
+    unsigned long keep_until = _ms->getMillis() + TEMP_RADIO_OTA_IDLE_MILLIS;
+    if ((long)(keep_until - revert_radio_at) > 0) {
+      revert_radio_at = keep_until ? keep_until : 1;   // 0 means 'no revert pending'
+    }
+  }
+}
+
+// True when 'client' must be kept out of the running OTA session: someone else
+// opened it. A session opened from the serial console has no owner and is not
+// guarded (as before); the console itself (client == NULL) is never refused.
+bool MyMesh::isOtaBusyFor(const ClientInfo* client) const {
+  if (client == NULL || !ota_owner_known || !board.isOTASessionActive()) return false;
+  return memcmp(ota_owner_key, client->id.pub_key, PUB_KEY_SIZE) != 0;
+}
+
+// 'client' opened a session with the command stamped 'start_timestamp'
+// (NULL: the serial console, a session without an owner).
+void MyMesh::noteOtaSessionOpened(const ClientInfo* client, uint32_t start_timestamp) {
+  ota_owner_known = (client != NULL);
+  if (client == NULL) return;
+  memcpy(ota_owner_key, client->id.pub_key, PUB_KEY_SIZE);
+
+  // Every update ends in a reboot, which forgets the in-RAM anti-replay
+  // timestamps: a recorded session could then be played back to put an older
+  // image in. Persisting the timestamp of this START makes it, and the login
+  // before it, a replay for good - see ClientACL::saveReplayFloor() for why the
+  // START and not a later packet. One flash write per session, done now so a
+  // power cut mid-transfer is covered too.
+  // Not covered, as upstream: packets recorded AFTER this START stay replayable
+  // after a reboot. For an update they are useless without a START (BEGIN is
+  // refused); a lone replayed 'reboot' or 'tempradio' is a denial of service at
+  // most. Closing that would need a floor at the end of the transfer, and with
+  // it the lock-out described in ClientACL.cpp.
+  acl.saveReplayFloor(_fs, client, start_timestamp);
 }
 
 int MyMesh::getAGCResetInterval() const {
@@ -147,8 +230,10 @@ uint32_t MyMesh::getCADFailRetryDelay() const {
   // At the fast OTA presets (low SF) the sticky PREAMBLE_DETECTED flag is
   // frequently raised by noise; the default 120-360ms backoff quantizes every
   // STATUS reply stall to multiples of that and dominates checkpoint latency.
-  // During an OTA session the channel is otherwise quiet, so re-check quickly.
-  if (board.isOTASessionActive()) {
+  // During an OTA session on a temporary preset the channel is otherwise quiet,
+  // so re-check quickly. Not on the normal preset: there the busy channel is
+  // real mesh traffic (see otaOwnsChannel()).
+  if (otaOwnsChannel()) {
     return 20;
   }
   return mesh::Mesh::getCADFailRetryDelay();
@@ -156,8 +241,10 @@ uint32_t MyMesh::getCADFailRetryDelay() const {
 
 uint32_t MyMesh::getCADFailMaxDuration() const {
   // Bound how long a noise-stuck preamble flag can defer the STATUS reply;
-  // the OTA client is silent while waiting, so forcing TX after 400ms is safe.
-  if (board.isOTASessionActive()) {
+  // the OTA client is silent while waiting, so forcing TX after 400ms is safe -
+  // on a temporary preset only. On the shared channel a forced transmit would
+  // land on top of someone else's packet.
+  if (otaOwnsChannel()) {
     return 400;
   }
   return mesh::Mesh::getCADFailMaxDuration();
@@ -553,12 +640,13 @@ int MyMesh::handleRequest(ClientInfo *sender, uint32_t sender_timestamp, uint8_t
     // Platform-neutral: the board decides whether mesh OTA is supported
     // (RP2040 and ESP32 boards implement it; others reply 'unsupported'
     // instead of staying silent, which the web client reports clearly).
-    if (sender == NULL || !sender->isAdmin()) {
+    // (sender is never NULL here: onPeerDataRecv() only passes known clients)
+    if (!sender->isAdmin()) {
       strcpy((char*)&reply_data[4], "Err - admin required");
       return 4 + strlen((char*)&reply_data[4]);
     }
-    noteOtaTraffic();
     if (payload_len < 2) {
+      noteOtaTraffic();
       strcpy((char*)&reply_data[4], "Err - bad OTA req");
       return 4 + strlen((char*)&reply_data[4]);
     }
@@ -567,15 +655,38 @@ int MyMesh::handleRequest(ClientInfo *sender, uint32_t sender_timestamp, uint8_t
     const uint8_t *req_payload = payload_len > 2 ? &payload[2] : NULL;
     size_t req_len = payload_len > 2 ? payload_len - 2 : 0;
 
+    // The session belongs to the admin that opened it: a second admin could
+    // otherwise abort it, restart it or mix its own chunks in. STATUS only reads.
+    if (opcode != OTA_BIN_OP_STATUS && isOtaBusyFor(sender)) {
+      // Like every binary WRITE, a foreign one gets no reply: answering each
+      // chunk of a stream would transmit over the owner's transfer.
+      if (opcode == OTA_BIN_OP_WRITE) return 0;
+      strcpy((char*)&reply_data[4], OTA_BUSY_REPLY);
+      return 4 + strlen((char*)&reply_data[4]);
+    }
+    noteOtaTraffic();
+
     char ota_reply[160];
     ota_reply[0] = 0;
     if (!board.handleOTABinaryCommand(opcode, req_payload, req_len, ota_reply)) {
       strcpy(ota_reply, "Err - OTA unsupported");
     }
 
+    if (opcode == OTA_BIN_OP_START && memcmp(ota_reply, "OK", 2) == 0) {
+      noteOtaSessionOpened(sender, sender_timestamp);
+    }
+
     size_t ota_reply_len = strlen(ota_reply);
     if (ota_reply_len == 0) {
-      return 0; // no reply for intermediate write chunks
+      // No reply for write chunks. NOTE: returning 0 also makes the caller skip
+      // its last_req_timestamp update, so the anti-replay floor does not advance
+      // on a WRITE. That is deliberate, not an oversight: chunks of one burst can
+      // arrive out of timestamp order (retransmits, repair passes), and the
+      // strict '>' check would then drop the late ones. A replayed WRITE needs an
+      // open session, which START/BEGIN (both replied, hence both checked) will
+      // not give a replayed packet; injected into the owner's live session it can
+      // at worst spoil an image that the MD5 check at END then refuses.
+      return 0;
     }
     if (ota_reply_len > MAX_PACKET_PAYLOAD - 4) {
       ota_reply_len = MAX_PACKET_PAYLOAD - 4;
@@ -938,7 +1049,12 @@ void MyMesh::onPeerDataRecv(mesh::Packet *packet, uint8_t type, int sender_idx, 
       client->last_req_timestamp = timestamp;
       client->last_activity = getRTCClock()->getCurrentTime();
 
-      uint32_t response_delay = is_ota_req ? OTA_SERVER_RESPONSE_DELAY_MILLIS : SERVER_RESPONSE_DELAY;
+      // Short OTA turnaround: always on a direct reply; on a flood reply only on
+      // a temporary preset, because on the shared channel the neighbours are
+      // still relaying the request we answer (same rule as the CLI branch below).
+      bool reply_floods = packet->isRouteFlood() || client->out_path_len == OUT_PATH_UNKNOWN;
+      bool ota_fast = is_ota_req && (!reply_floods || tempRadioApplied());
+      uint32_t response_delay = ota_fast ? OTA_SERVER_RESPONSE_DELAY_MILLIS : SERVER_RESPONSE_DELAY;
 
       if (packet->isRouteFlood()) {
         // let this sender know path TO here, so they can use sendDirect(), and ALSO encode the response
@@ -978,7 +1094,14 @@ void MyMesh::onPeerDataRecv(mesh::Packet *packet, uint8_t type, int sender_idx, 
 
       // len can be > original length, but 'text' will be padded with zeroes
       data[len] = 0; // need to make a C string again, with null terminator
-      bool ota_command = isOtaCLICommand((char *)&data[5]);
+      // Short OTA turnaround: always on a direct reply; on a flood reply only on
+      // a temporary preset, because on the shared channel the neighbours are
+      // still relaying the command we answer and the standard delays let them.
+      bool reply_floods = (client->out_path_len == OUT_PATH_UNKNOWN);
+      bool ota_fast = classifyOtaCommand((char *)&data[5]) != OTA_CLI_NONE
+                   && (!reply_floods || tempRadioApplied());
+      uint32_t ack_delay = ota_fast ? OTA_TXT_ACK_DELAY : TXT_ACK_DELAY;
+      uint32_t reply_delay = ota_fast ? OTA_CLI_REPLY_DELAY_MILLIS : CLI_REPLY_DELAY_MILLIS;
 
       if (flags == TXT_TYPE_PLAIN) { // for legacy CLI, send Acks
         uint32_t ack_hash; // calc truncated hash of the message timestamp + text + sender pub_key, to prove
@@ -988,9 +1111,8 @@ void MyMesh::onPeerDataRecv(mesh::Packet *packet, uint8_t type, int sender_idx, 
 
         mesh::Packet *ack = createAck(ack_hash);
         if (ack) {
-          uint32_t ack_delay = ota_command ? OTA_TXT_ACK_DELAY : TXT_ACK_DELAY;
           if (client->out_path_len == OUT_PATH_UNKNOWN) {
-            sendFloodReply(ack, TXT_ACK_DELAY, packet->getPathHashSize());
+            sendFloodReply(ack, ack_delay, packet->getPathHashSize());
           } else {
             sendDirect(ack, client->out_path, client->out_path_len, ack_delay);
           }
@@ -1006,7 +1128,9 @@ void MyMesh::onPeerDataRecv(mesh::Packet *packet, uint8_t type, int sender_idx, 
       if (is_retry) {
         *reply = 0;
       } else {
+        cli_client = client;   // lets handleCommand() tell who is asking (OTA session owner)
         handleCommand(sender_timestamp, command, reply);
+        cli_client = NULL;
       }
       int text_len = strlen(reply);
       if (text_len > 0) {
@@ -1021,9 +1145,8 @@ void MyMesh::onPeerDataRecv(mesh::Packet *packet, uint8_t type, int sender_idx, 
 
         auto reply = createDatagram(PAYLOAD_TYPE_TXT_MSG, client->id, secret, temp, 5 + text_len);
         if (reply) {
-          uint32_t reply_delay = ota_command ? OTA_CLI_REPLY_DELAY_MILLIS : CLI_REPLY_DELAY_MILLIS;
           if (client->out_path_len == OUT_PATH_UNKNOWN) {
-            sendFloodReply(reply, CLI_REPLY_DELAY_MILLIS, packet->getPathHashSize());
+            sendFloodReply(reply, reply_delay, packet->getPathHashSize());
           } else {
             sendDirect(reply, client->out_path, client->out_path_len, reply_delay);
           }
@@ -1154,6 +1277,9 @@ MyMesh::MyMesh(mesh::MainBoard &board, mesh::Radio &radio, mesh::MillisecondCloc
   set_radio_at = revert_radio_at = 0;
   temp_radio_for_ota = false;
   temp_radio_ota_quiet_since = 0;
+  ota_owner_known = false;
+  memset(ota_owner_key, 0, sizeof(ota_owner_key));
+  cli_client = NULL;
   _logging = false;
   region_load_active = false;
   recv_pkt_region = NULL;
@@ -1223,6 +1349,8 @@ void MyMesh::begin(FILESYSTEM *fs) {
   // load persisted prefs
   _cli.loadPrefs(_fs);
   acl.load(_fs, self_id);
+  // Anything an admin sent up to its last OTA session start stays a replay after a reboot.
+  acl.loadReplayFloors(_fs);
   // TODO: key_store.begin();
   region_map.load(_fs);
 
@@ -1291,7 +1419,12 @@ void MyMesh::applyTempRadioParams(float freq, float bw, uint8_t sf, uint8_t cr, 
   temp_radio_for_ota = false;        // set again by setTempRadioForOta() for 'tempradio ...,ota'
   temp_radio_ota_quiet_since = 0;
 
-  revert_radio_at = futureMillis(2000 + timeout_mins * 60 * 1000); // schedule when to revert radio params
+  // Unsigned and bounded: 'timeout_mins * 60 * 1000' in int overflows past ~35790
+  // minutes, and millisHasNowPassed() needs the deadline less than 2^31 ms away.
+  // CommonCLI already clamps; this keeps any other caller safe too.
+  uint32_t mins = timeout_mins < 1 ? 1 : (timeout_mins > TEMP_RADIO_MAX_TIMEOUT_MINS ? TEMP_RADIO_MAX_TIMEOUT_MINS : (uint32_t)timeout_mins);
+  revert_radio_at = _ms->getMillis() + 2000UL + mins * 60000UL; // schedule when to revert radio params
+  if (revert_radio_at == 0) revert_radio_at = 1;   // 0 means 'no revert pending'
 }
 
 bool MyMesh::formatFileSystem() {
@@ -1472,17 +1605,7 @@ void MyMesh::clearStats() {
   ((SimpleMeshTables *)getTables())->resetStats();
 }
 
-// 'ota ...' and 'start ota' (text transport), after the optional '<hex>|'
-// reply-matching prefix the web client adds.
-static bool isOtaCliCommand(const char *c) {
-  const char *bar = strchr(c, '|');
-  if (bar && bar - c <= 4) c = bar + 1;
-  while (*c == ' ') c++;
-  return memcmp(c, "ota", 3) == 0 || memcmp(c, "start ota", 9) == 0;
-}
-
 void MyMesh::handleCommand(uint32_t sender_timestamp, char *command, char *reply) {
-  if (isOtaCliCommand(command)) noteOtaTraffic();
   if (region_load_active) {
     if (StrHelper::isBlank(command)) {  // empty/blank line, signal to terminate 'load' operation
       region_map = temp_map;  // copy over the temp instance as new current map
@@ -1527,6 +1650,23 @@ void MyMesh::handleCommand(uint32_t sender_timestamp, char *command, char *reply
     memcpy(reply, command, prefix_len);           // reflect the prefix back
     reply += prefix_len;
     command += prefix_len;
+  }
+
+  // OTA commands (text transport). Classified here, on the command as it will
+  // be executed, so the session guard and CommonCLI can never disagree.
+  const OtaCliKind ota_kind = classifyOtaCommand(command);
+  if (ota_kind != OTA_CLI_NONE) {
+    // The session belongs to the admin that opened it; 'ota status' only reads.
+    if (ota_kind != OTA_CLI_STATUS && isOtaBusyFor(cli_client)) {
+      strcpy(reply, OTA_BUSY_REPLY);
+      return;
+    }
+    noteOtaTraffic();
+    _cli.handleCommand(sender_timestamp, command, reply);
+    if (ota_kind == OTA_CLI_START && memcmp(reply, "OK", 2) == 0) {
+      noteOtaSessionOpened(cli_client, sender_timestamp);   // NULL (serial console): session without an owner
+    }
+    return;
   }
 
   // handle ACL related commands
@@ -1598,6 +1738,9 @@ void MyMesh::loop() {
   // receive through, landing in the middle of the client's chunk stream. A due
   // advert simply goes out once the session ends.
   const bool ota_quiet = board.isOTASessionActive();
+  // Session over (finished, aborted or timed out): forget who owned it, so a
+  // later session opened from the serial console does not inherit a stale owner.
+  if (!ota_quiet) ota_owner_known = false;
   if (!ota_quiet && next_flood_advert && millisHasNowPassed(next_flood_advert)) {
     mesh::Packet *pkt = createSelfAdvert();
     uint32_t delay_millis = 0;

@@ -108,9 +108,18 @@ class MyMesh : public mesh::Mesh, public CommonCLICallbacks {
   unsigned long set_radio_at, revert_radio_at;
   bool temp_radio_for_ota;
   unsigned long temp_radio_ota_quiet_since;   // last OTA traffic on a 'tempradio ...,ota' preset; 0 = not watching
-  void noteOtaTraffic() {
-    if (temp_radio_ota_quiet_since) temp_radio_ota_quiet_since = millis() | 1;
-  }
+  void noteOtaTraffic();
+  // A 'tempradio' preset is in effect right now (switched to, not yet reverted).
+  bool tempRadioApplied() const { return revert_radio_at != 0 && set_radio_at == 0; }
+  // The aggressive OTA channel settings only apply off the shared mesh channel.
+  bool otaOwnsChannel() const;
+  // Admin that opened the running OTA session, by public key: a ClientInfo
+  // pointer would not survive an ACL change, the key survives a re-login.
+  bool ota_owner_known;
+  uint8_t ota_owner_key[PUB_KEY_SIZE];
+  bool isOtaBusyFor(const ClientInfo* client) const;
+  void noteOtaSessionOpened(const ClientInfo* client, uint32_t start_timestamp);
+  ClientInfo* cli_client;   // radio sender of the CLI command being handled; NULL on the serial console
   float pending_freq;
   float pending_bw;
   uint8_t pending_sf;
