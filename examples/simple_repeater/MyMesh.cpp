@@ -72,6 +72,9 @@
 #define CLI_REPLY_DELAY_MILLIS      600
 
 #define LAZY_CONTACTS_WRITE_DELAY    5000
+#define PING_TIMEOUT_MILLIS          8000
+#define PING_MAX_COUNT               100   // max pings accepted by a single 'ping' command
+#define PING_INTERVAL_MILLIS         1700   // pacing gap between consecutive pings (>= CLI_REPLY_DELAY_MILLIS so remote replies keep their order)
 
 void MyMesh::putNeighbour(const mesh::Identity &id, uint32_t timestamp, float snr) {
 #if MAX_NEIGHBOURS // check if neighbours enabled
@@ -98,6 +101,318 @@ void MyMesh::putNeighbour(const mesh::Identity &id, uint32_t timestamp, float sn
   neighbour->heard_timestamp = getRTCClock()->getCurrentTime();
   neighbour->snr = (int8_t)(snr * 4);
 #endif
+}
+
+// Nearest scheduled wake for a low-power idle: the deadline of an in-progress ping
+// session. Returns 0 when nothing is pending.
+uint32_t MyMesh::nextAppWake(uint32_t now) const {
+  uint32_t best = 0;
+  (void)now;
+
+  if (pending_ping.session_active && (pending_ping.active || pending_ping.next_pending)) {
+    best = pending_ping.active ? pending_ping.expiry_at : pending_ping.next_at;
+    if (best == 0) best = 1;   // 0 is this hook's "nothing pending", and a deadline can land on it
+  }
+
+  return best;
+}
+
+// Resolves a full pubkey, or a unique prefix matched against the neighbours table.
+bool MyMesh::resolvePingTarget(const char* destination, mesh::Identity& target, char* error_reply) {
+  while (*destination == ' ') {
+    destination++;
+  }
+  if (*destination == 0) {
+    strcpy(error_reply, "Err - destination required");
+    return false;
+  }
+
+  int hex_len = strlen(destination);
+  if ((hex_len & 1) != 0) {
+    strcpy(error_reply, "Err - hex length must be even");
+    return false;
+  }
+
+  if (hex_len == PUB_KEY_SIZE * 2) {
+    if (!mesh::Utils::fromHex(target.pub_key, PUB_KEY_SIZE, destination)) {
+      strcpy(error_reply, "Err - bad pubkey");
+      return false;
+    }
+  } else {
+    int prefix_len = hex_len / 2;
+    if (prefix_len <= 0 || prefix_len > PUB_KEY_SIZE) {
+      strcpy(error_reply, "Err - bad pubkey prefix");
+      return false;
+    }
+
+    uint8_t prefix[PUB_KEY_SIZE];
+    if (!mesh::Utils::fromHex(prefix, prefix_len, destination)) {
+      strcpy(error_reply, "Err - bad pubkey prefix");
+      return false;
+    }
+
+    int matches = 0;
+#if MAX_NEIGHBOURS
+    for (int i = 0; i < MAX_NEIGHBOURS; i++) {
+      if (neighbours[i].heard_timestamp == 0) {
+        continue;
+      }
+      if (memcmp(neighbours[i].id.pub_key, prefix, prefix_len) == 0) {
+        target = neighbours[i].id;
+        matches++;
+      }
+    }
+#endif
+    if (matches == 0) {
+      strcpy(error_reply, "Err - neighbor not found");
+      return false;
+    }
+    if (matches > 1) {
+      strcpy(error_reply, "Err - ambiguous prefix");
+      return false;
+    }
+  }
+
+  if (target.matches(self_id)) {
+    strcpy(error_reply, "Err - cannot ping self");
+    return false;
+  }
+  return true;
+}
+
+bool MyMesh::startPingSession(const mesh::Identity& target, uint16_t count, bool reply_remote,
+                              const char* cli_prefix, char* error_reply) {
+  if (pending_ping.session_active) {
+    strcpy(error_reply, "Err - ping busy");
+    return false;
+  }
+
+  pending_ping.session_active = true;
+  pending_ping.reply_remote = reply_remote;
+  pending_ping.local_out = _local_reply_sink;
+  pending_ping.target = target;
+  pending_ping.requester = active_cli_client ? active_cli_client->id : self_id;
+  pending_ping.requester_path_hash_size = active_cli_path_hash_size > 0 ? active_cli_path_hash_size : PATH_HASH_SIZE;
+  // Region of the request, kept by id for the async replies: recv_pkt_region is per-packet state
+  pending_ping.req_has_region = reply_remote && recv_pkt_region != NULL;
+  pending_ping.req_region_id = pending_ping.req_has_region ? recv_pkt_region->id : 0;
+  StrHelper::strncpy(pending_ping.cli_prefix, cli_prefix ? cli_prefix : "", sizeof(pending_ping.cli_prefix));
+  pending_ping.count = count;
+  pending_ping.seq = 0;
+  pending_ping.recv = 0;
+  pending_ping.next_pending = false;
+  pending_ping.rtt_sum = pending_ping.rtt_min = pending_ping.rtt_max = 0;
+  pending_ping.lsnr_sum = 0; pending_ping.lsnr_min = pending_ping.lsnr_max = 0;
+  pending_ping.rsnr_sum = 0; pending_ping.rsnr_min = pending_ping.rsnr_max = 0;
+  pending_ping.active = false;
+
+  if (!firePing(error_reply)) {
+    pending_ping.session_active = false;
+    return false;
+  }
+  return true;
+}
+
+// Sends one TRACE for the next sequence number and arms the in-flight state.
+bool MyMesh::firePing(char* error_reply) {
+  uint8_t path[4];
+  memcpy(path, pending_ping.target.pub_key, sizeof(path));
+  uint8_t flags = 0x02; // 4-byte trace path hashes, same encoding as companion TRACE
+  uint32_t auth_code;
+  getRNG()->random((uint8_t*)&pending_ping.tag, 4);
+  getRNG()->random((uint8_t*)&auth_code, 4);
+
+  mesh::Packet* pkt = createTrace(pending_ping.tag, auth_code, flags);
+  if (pkt == NULL) {
+    if (error_reply) strcpy(error_reply, "Err - packet pool empty");
+    return false;
+  }
+
+  pending_ping.seq++;
+  pending_ping.active = true;
+  pending_ping.success = false;
+  pending_ping.started_at = millis();
+  pending_ping.expiry_at = futureMillis(PING_TIMEOUT_MILLIS);
+  pending_ping.next_pending = false;
+  pending_ping.remote_snr = 0;
+  pending_ping.local_snr = 0;
+
+  sendDirect(pkt, path, sizeof(path));
+  return true;
+}
+
+// Folds the just-completed in-flight ping into the session aggregates.
+void MyMesh::accumulatePingStats() {
+  if (!pending_ping.success) return;  // misses don't contribute to rtt/snr stats
+
+  unsigned long rtt = pending_ping.last_rtt;
+  if (pending_ping.recv == 0) {  // first sample seeds the min/max trackers
+    pending_ping.rtt_min = pending_ping.rtt_max = rtt;
+    pending_ping.lsnr_min = pending_ping.lsnr_max = pending_ping.local_snr;
+    pending_ping.rsnr_min = pending_ping.rsnr_max = pending_ping.remote_snr;
+  } else {
+    if (rtt < pending_ping.rtt_min) pending_ping.rtt_min = rtt;
+    if (rtt > pending_ping.rtt_max) pending_ping.rtt_max = rtt;
+    if (pending_ping.local_snr < pending_ping.lsnr_min) pending_ping.lsnr_min = pending_ping.local_snr;
+    if (pending_ping.local_snr > pending_ping.lsnr_max) pending_ping.lsnr_max = pending_ping.local_snr;
+    if (pending_ping.remote_snr < pending_ping.rsnr_min) pending_ping.rsnr_min = pending_ping.remote_snr;
+    if (pending_ping.remote_snr > pending_ping.rsnr_max) pending_ping.rsnr_max = pending_ping.remote_snr;
+  }
+  pending_ping.recv++;
+  pending_ping.rtt_sum += rtt;
+  pending_ping.lsnr_sum += pending_ping.local_snr;
+  pending_ping.rsnr_sum += pending_ping.remote_snr;
+}
+
+// Prints hundredths as "[-]W.FF". Not %f: RP2040 builds link newlib-nano without
+// float printf, where %f prints nothing at all, and pulling it in costs ~7 KB of
+// flash. SNRs are quarter-dB integers anyway, so this is exact.
+static char* printCentis(char* p, int32_t centis) {
+  uint32_t a = centis < 0 ? (uint32_t)(-centis) : (uint32_t)centis;
+  return p + sprintf(p, "%s%lu.%02lu", centis < 0 ? "-" : "",
+                     (unsigned long)(a / 100), (unsigned long)(a % 100));
+}
+
+// Mean of quarter-dB samples, in hundredths, rounded half away from zero.
+static int32_t avgQuarterCentis(int32_t sum, uint16_t n) {
+  int32_t num = sum * 25;
+  return (num >= 0 ? num + n / 2 : num - n / 2) / n;
+}
+
+// One per-ping result line. For a single ping (count==1) the legacy format is preserved.
+void MyMesh::formatPingLine(char* out) const {
+  char* p = out;
+  if (pending_ping.count > 1) {
+    p += sprintf(p, "seq=%u/%u ", (unsigned)pending_ping.seq, (unsigned)pending_ping.count);
+  }
+  if (!pending_ping.success) {
+    strcpy(p, "timeout");
+    return;
+  }
+  p += sprintf(p, "rtt=%lums snr_rx=", pending_ping.last_rtt);
+  p = printCentis(p, pending_ping.local_snr * 25);
+  p += sprintf(p, " snr_tx=");
+  printCentis(p, pending_ping.remote_snr * 25);
+}
+
+// Global summary over the whole session.
+void MyMesh::formatPingSummary(char* out) const {
+  uint16_t sent = pending_ping.seq;   // pings actually transmitted
+  uint16_t recv = pending_ping.recv;
+  uint16_t lost = sent - recv;
+  uint32_t loss_permille = (sent == 0) ? 0 : ((uint32_t)lost * 1000UL) / sent;
+
+  char* p = out;
+  p += sprintf(p, "--- stats: sent=%u recv=%u loss=%lu.%lu%%",
+               (unsigned)sent, (unsigned)recv,
+               (unsigned long)(loss_permille / 10), (unsigned long)(loss_permille % 10));
+  if (recv > 0) {
+    p += sprintf(p, " rtt=%lu/%lu/%lu ms",
+                 pending_ping.rtt_min, pending_ping.rtt_sum / recv, pending_ping.rtt_max);
+    p += sprintf(p, " snr_rx=");
+    p = printCentis(p, pending_ping.lsnr_min * 25);
+    *p++ = '/';
+    p = printCentis(p, avgQuarterCentis(pending_ping.lsnr_sum, recv));
+    *p++ = '/';
+    p = printCentis(p, pending_ping.lsnr_max * 25);
+    p += sprintf(p, " snr_tx=");
+    p = printCentis(p, pending_ping.rsnr_min * 25);
+    *p++ = '/';
+    p = printCentis(p, avgQuarterCentis(pending_ping.rsnr_sum, recv));
+    *p++ = '/';
+    printCentis(p, pending_ping.rsnr_max * 25);
+  }
+}
+
+// Writes one line of an async reply to the local console the command came from.
+void MyMesh::writeLocalReply(void (*sink)(const char* reply), const char* line) {
+  if (sink) {
+    sink(line);
+  } else {
+    Serial.print("  -> "); Serial.println(line);   // same framing as the serial CLI in main.cpp
+  }
+}
+
+// Reports a per-ping line or the summary to whoever started the session: the local
+// console, or the remote requester (one CLI-data datagram).
+void MyMesh::sendPingLine(bool summary) {
+  ClientInfo* client = NULL;
+  if (pending_ping.reply_remote) {
+    client = acl.getClient(pending_ping.requester.pub_key, PUB_KEY_SIZE);
+    if (client == NULL) {
+      endPingSession();
+      return;
+    }
+  }
+
+  uint8_t temp[5 + CommonCLI::MAX_CMD_PREFIX_LEN + 161];
+  char* reply = (char*)&temp[5];
+  reply[0] = 0;
+  if (pending_ping.cli_prefix[0]) {
+    strcpy(reply, pending_ping.cli_prefix);
+    reply += strlen(reply);
+  }
+  if (summary) {
+    formatPingSummary(reply);
+  } else {
+    formatPingLine(reply);
+  }
+
+  if (!pending_ping.reply_remote) {
+    writeLocalReply(pending_ping.local_out, (char*)&temp[5]);
+    return;
+  }
+
+  int text_len = strlen((char*)&temp[5]);
+  uint32_t timestamp = getRTCClock()->getCurrentTimeUnique();
+  memcpy(temp, &timestamp, 4);
+  temp[4] = (TXT_TYPE_CLI_DATA << 2);
+
+  auto pkt = createDatagram(PAYLOAD_TYPE_TXT_MSG, client->id, client->shared_secret, temp, 5 + text_len);
+  if (pkt) {
+    if (client->out_path_len == OUT_PATH_UNKNOWN) {
+      // scope it like the request, as an immediate CLI reply would have been (a Region
+      // removed since then falls back to the default scope)
+      const RegionEntry* req_region = pending_ping.req_has_region ? region_map.findById(pending_ping.req_region_id) : NULL;
+      sendFloodReplyFor(req_region, pkt, CLI_REPLY_DELAY_MILLIS, pending_ping.requester_path_hash_size);
+    } else {
+      sendDirect(pkt, client->out_path, client->out_path_len, CLI_REPLY_DELAY_MILLIS);
+    }
+  }
+}
+
+// Drives a session forward after one ping completes (success or timeout).
+void MyMesh::completePingAndAdvance() {
+  accumulatePingStats();
+  sendPingLine(false);   // independent per-ping result
+  if (!pending_ping.session_active) return;  // requester is gone
+
+  if (pending_ping.seq < pending_ping.count) {
+    pending_ping.next_at = futureMillis(PING_INTERVAL_MILLIS);  // pace the next ping
+    pending_ping.next_pending = true;
+  } else {
+    // a single local ping keeps its legacy one-line reply
+    if (pending_ping.reply_remote || pending_ping.count > 1) sendPingLine(true);  // global summary
+    endPingSession();
+  }
+}
+
+// Cancels the session in progress, summarising what completed so far to its owner.
+void MyMesh::stopPingSession() {
+  if (pending_ping.active) {   // the ping still in flight was neither answered nor lost
+    pending_ping.active = false;
+    pending_ping.seq--;
+  }
+  if (pending_ping.reply_remote || pending_ping.count > 1) sendPingLine(true);
+  endPingSession();
+}
+
+void MyMesh::endPingSession() {
+  pending_ping.session_active = false;
+  pending_ping.active = false;
+  pending_ping.reply_remote = false;
+  pending_ping.next_pending = false;
+  pending_ping.cli_prefix[0] = 0;
 }
 
 uint8_t MyMesh::handleLoginReq(const mesh::Identity& sender, const uint8_t* secret, uint32_t sender_timestamp, const uint8_t* data, bool is_flood) {
@@ -539,10 +854,16 @@ bool MyMesh::isLooped(const mesh::Packet* packet, const uint8_t max_counters[]) 
 }
 
 void MyMesh::sendFloodReply(mesh::Packet* packet, unsigned long delay_millis, uint8_t path_hash_size) {
+  sendFloodReplyFor(recv_pkt_region, packet, delay_millis, path_hash_size);
+}
+
+// Same, for a deferred reply: by then recv_pkt_region belongs to some later packet, so
+// the caller passes the Region its request matched (NULL = direct or unknown scope).
+void MyMesh::sendFloodReplyFor(const RegionEntry* req_region, mesh::Packet* packet, unsigned long delay_millis, uint8_t path_hash_size) {
   TransportKey req_scope;
-  bool is_wildcard = recv_pkt_region != NULL && recv_pkt_region->isWildcard();
-  bool req_scope_known = recv_pkt_region != NULL && !is_wildcard
-                      && region_map.getTransportKeysFor(*recv_pkt_region, &req_scope, 1) > 0;
+  bool is_wildcard = req_region != NULL && req_region->isWildcard();
+  bool req_scope_known = req_region != NULL && !is_wildcard
+                      && region_map.getTransportKeysFor(*req_region, &req_scope, 1) > 0;
 
   switch (mesh::chooseReplyScope(req_scope_known, is_wildcard, !default_scope.isNull())) {
     case mesh::REPLY_SCOPE_REQUEST:
@@ -768,6 +1089,33 @@ void MyMesh::getPeerSharedSecret(uint8_t *dest_secret, int peer_idx) {
   }
 }
 
+void MyMesh::onTraceRecv(mesh::Packet* packet, uint32_t tag, uint32_t auth_code, uint8_t flags,
+                         const uint8_t* path_snrs, const uint8_t* path_hashes, uint8_t path_len) {
+  (void)auth_code;
+
+  if (!pending_ping.active || tag != pending_ping.tag) {
+    return;
+  }
+
+  uint8_t path_sz = 1 << (flags & 0x03);
+  if (path_len < path_sz || (path_len % path_sz) != 0) {
+    return;
+  }
+
+  uint8_t hop_count = path_len / path_sz;
+  if (memcmp(path_hashes, pending_ping.target.pub_key, path_sz) != 0 || hop_count == 0) {
+    return;
+  }
+
+  pending_ping.success = true;
+  pending_ping.remote_snr = (int8_t)path_snrs[0];
+  pending_ping.local_snr = (int8_t)(packet->getSNR() * 4.0f);
+  pending_ping.last_rtt = millis() - pending_ping.started_at;
+  pending_ping.active = false;  // this in-flight ping is resolved
+
+  completePingAndAdvance();   // accumulate, report, schedule the next ping or summarise
+}
+
 static bool isShare(const mesh::Packet *packet) {
   if (packet->hasTransportCodes()) {
     return packet->transport_codes[0] == 0 && packet->transport_codes[1] == 0;  // codes { 0, 0 } means 'send to nowhere'
@@ -872,7 +1220,11 @@ void MyMesh::onPeerDataRecv(mesh::Packet *packet, uint8_t type, int sender_idx, 
       if (is_retry) {
         *reply = 0;
       } else {
+        active_cli_client = client;
+        active_cli_path_hash_size = packet->getPathHashSize();
         handleCommand(sender_timestamp, command, reply);
+        active_cli_client = NULL;
+        active_cli_path_hash_size = PATH_HASH_SIZE;
       }
       int text_len = strlen(reply);
       if (text_len > 0) {
@@ -1019,6 +1371,10 @@ MyMesh::MyMesh(mesh::MainBoard &board, mesh::Radio &radio, mesh::MillisecondCloc
   set_radio_at = revert_radio_at = 0;
   _logging = false;
   region_load_active = false;
+  active_cli_client = NULL;
+  active_cli_path_hash_size = PATH_HASH_SIZE;
+  memset(&pending_ping, 0, sizeof(pending_ping));
+  _local_reply_sink = NULL;
   recv_pkt_region = NULL;
 
 #if MAX_NEIGHBOURS
@@ -1370,11 +1726,16 @@ void MyMesh::handleCommand(uint32_t sender_timestamp, char *command, char *reply
 
   while (*command == ' ') command++; // skip leading spaces
 
+  char* reply_start = reply;
+  char cli_prefix[CommonCLI::MAX_CMD_PREFIX_LEN + 1];
+  cli_prefix[0] = 0;
   // Optional "<hex-token>|" prefix (for companion radio CLI). The token is not a
   // fixed 2 chars: mccli sends 2, other clients more, and a mis-parsed prefix makes
   // the whole command unrecognisable, so measure it instead of assuming.
   uint8_t prefix_len = CommonCLI::getCommandPrefixLen(command);
   if (prefix_len > 0) {
+    memcpy(cli_prefix, command, prefix_len);      // remembered for async replies (see 'ping')
+    cli_prefix[prefix_len] = 0;
     memcpy(reply, command, prefix_len);           // reflect the prefix back
     reply += prefix_len;
     command += prefix_len;
@@ -1423,6 +1784,40 @@ void MyMesh::handleCommand(uint32_t sender_timestamp, char *command, char *reply
       sendNodeDiscoverReq();
       strcpy(reply, "OK - Discover sent");
     }
+  } else if (strcmp(command, "ping") == 0 || memcmp(command, "ping ", 5) == 0) {
+    char* arg = command + 4;
+    while (*arg == ' ') arg++;
+    // optional 2nd argument: number of pings to send
+    int count = 1;
+    char* sp = strchr(arg, ' ');
+    if (sp != NULL) {
+      *sp = 0;  // terminate the pubkey token
+      const char* cp = sp + 1;
+      while (*cp == ' ') cp++;
+      if (*cp) count = atoi(cp);
+    }
+    if (count < 1) count = 1;
+    if (count > PING_MAX_COUNT) count = PING_MAX_COUNT;
+
+    if (*arg == 0) {
+      strcpy(reply, "Usage: ping <pubkey|prefix> [count] | ping stop");
+    } else if (strcmp(arg, "stop") == 0 || strcmp(arg, "cancel") == 0) {
+      if (pending_ping.session_active) {
+        stopPingSession();   // local or remote session alike
+        strcpy(reply, "OK - ping stopped");
+      } else {
+        strcpy(reply, "Err - no ping in progress");
+      }
+    } else {
+      mesh::Identity target;
+      bool reply_remote = sender_timestamp != 0 && active_cli_client != NULL;
+      if (resolvePingTarget(arg, target, reply) &&
+          startPingSession(target, (uint16_t)count, reply_remote, cli_prefix, reply)) {
+        // never blocks: per-ping lines and the summary follow asynchronously from loop(),
+        // to the local console or to the remote requester
+        reply_start[0] = 0;
+      }
+    }
   } else{
     _cli.handleCommand(sender_timestamp, command, reply);  // common CLI commands
   }
@@ -1434,6 +1829,23 @@ void MyMesh::loop() {
 #endif
 
   mesh::Mesh::loop();
+
+  // drive an in-progress ping session (local or remote, both asynchronous)
+  if (pending_ping.session_active) {
+    if (pending_ping.active) {
+      if (millisHasNowPassed(pending_ping.expiry_at)) {  // current ping timed out
+        pending_ping.success = false;
+        pending_ping.active = false;
+        completePingAndAdvance();
+      }
+    } else if (pending_ping.next_pending && millisHasNowPassed(pending_ping.next_at)) {  // time to fire the next ping
+      pending_ping.next_pending = false;
+      if (!firePing(NULL)) {  // packet pool momentarily empty: retry after the pacing gap
+        pending_ping.next_at = futureMillis(PING_INTERVAL_MILLIS);
+        pending_ping.next_pending = true;
+      }
+    }
+  }
 
   if (next_flood_advert && millisHasNowPassed(next_flood_advert)) {
     mesh::Packet *pkt = createSelfAdvert();
@@ -1521,5 +1933,8 @@ bool MyMesh::hasPendingWork() const {
 #if defined(WITH_BRIDGE)
   if (bridge.isRunning()) return true;  // bridge needs WiFi radio, can't sleep
 #endif
+  // a ping session is paced (PING_INTERVAL_MILLIS) and timed out (PING_TIMEOUT_MILLIS)
+  // from loop(): sleeping in between would stretch both
+  if (pending_ping.session_active) return true;
   return _mgr->getOutboundTotal() > 0;
 }
