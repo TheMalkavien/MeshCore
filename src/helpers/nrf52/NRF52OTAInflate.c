@@ -11,7 +11,8 @@
 // Every table below is pinned into .data.ramfunc, i.e. RAM. Merely dropping
 // 'const' is not enough - GCC moves a never-written static array into .rodata
 // anyway, and .rodata is in the app region that the applier erases out from
-// under itself. tools/tests/check_ramfunc.py fails the build if one escapes.
+// under itself. tools/tests/check_ramfunc.py, run as a post-link step of the
+// *_lora_ota envs, fails the build if one escapes.
 static int16_t inf_lens[29] OTA_INFLATE_RAMDATA = {
   3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31,
   35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258
@@ -343,6 +344,12 @@ int ota_inflate_gzip(const uint8_t *in, uint32_t inlen, ota_inflate_sink *sink,
   rc = inf_blocks(st);
   if (rc != OTA_INFLATE_OK) return rc;
 
+  // inf_bits() pulls input one byte at a time, so incnt now sits right after
+  // the byte holding the final end-of-block code. What follows must be the
+  // 8-byte trailer and nothing else; otherwise the ISIZE read below comes
+  // from the wrong place and "decoded fine" means nothing.
+  if (st->incnt + 8 != inlen) return OTA_INFLATE_ERR_TRAILER;
+
   if (out_len) *out_len = st->outcnt;
   if (isize) {
     *isize = (uint32_t) in[inlen - 4]
@@ -351,6 +358,21 @@ int ota_inflate_gzip(const uint8_t *in, uint32_t inlen, ota_inflate_sink *sink,
            | ((uint32_t) in[inlen - 1] << 24);
   }
   return OTA_INFLATE_OK;
+}
+
+// No table (see the header), and nothing a compiler could turn into a libc
+// call. A compiler that recognises the CRC idiom and substitutes a table
+// lookup would put that table in .rodata: check_ramfunc.py catches it.
+OTA_INFLATE_RAMFUNC
+uint32_t ota_crc32_update(uint32_t crc, const uint8_t *data, uint32_t len) {
+  crc = ~crc;
+  while (len-- > 0) {
+    crc ^= *data++;
+    for (int k = 0; k < 8; k++) {
+      crc = (crc >> 1) ^ (0xEDB88320UL & (0UL - (crc & 1UL)));
+    }
+  }
+  return ~crc;
 }
 
 // Footer-only helper, used before the applier commits to anything. Not a

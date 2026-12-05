@@ -27,7 +27,8 @@ extern "C" {
 
 // A session that stays armed/active with no OTA traffic (client gone, lost
 // abort packet) would otherwise hold the OTA state forever. After this idle
-// window the session is safely discarded on the next OTA command.
+// window the session is discarded: by tick() if the board calls it from its
+// loop, otherwise on the next OTA command.
 #ifndef NRF52_OTA_SESSION_TIMEOUT_MS
   #define NRF52_OTA_SESSION_TIMEOUT_MS (5UL * 60UL * 1000UL)
 #endif
@@ -203,6 +204,15 @@ void NRF52OTAController::expireIfIdle() {
   clearState();
 }
 
+// Without this the expiry above only happens when another OTA command shows
+// up - which, for a client that walked away, may be never: the 4KB staging
+// buffer and the hash context then stay allocated until the next reboot.
+// Cheap enough to call on every pass of the main loop (two compares when
+// nothing is running).
+void NRF52OTAController::tick() {
+  expireIfIdle();
+}
+
 // Nothing to undo in flash: an aborted transfer just leaves bytes in the
 // staging area, which the next 'begin' overwrites. What must not survive is an
 // armed record, and 'begin' clears that before the first byte lands.
@@ -337,7 +347,10 @@ bool NRF52OTAController::armRecord(char reply[]) {
                     (unsigned long) _flashed_size, (unsigned long) isize);
 
   // The record has to be readable by the dry run, which reads it from flash.
-  flash_nrf5x_erase(nrf52OtaRecordPage());
+  // No explicit erase first: flash_nrf5x_write() goes through the core's page
+  // cache, and the flush below already erases the page before programming it
+  // whenever its content changes. Erasing here as well just wore the record
+  // page twice per update ('begin' has left it blank in any case).
   if (flash_nrf5x_write(nrf52OtaRecordPage(), &rec, sizeof(rec)) < 0) {
     OTA_DEBUG_PRINTLN("end failed: cannot write the OTA record");
     strcpy(reply, "Err - record write failed");
@@ -415,7 +428,13 @@ bool NRF52OTAController::handleCommand(const char *command, char reply[]) {
       strcpy(reply, "Err - run 'start ota' first");
       return true;
     }
-    if (_active) {
+    // The reply to 'begin' gets lost like any other packet. As long as not a
+    // single byte has arrived, a second 'begin' may be the client retrying the
+    // first one: let it through to the parser, and compare below. Once data
+    // has come in, a 'begin' can only be a mistake.
+    const bool begin_retry = _active;
+    if (_active && (_received_size != 0 || _flashed_size != 0
+                    || _stage_range_count != 0 || _stream_started)) {
       OTA_DEBUG_PRINTLN("begin rejected: OTA already running");
       strcpy(reply, "Err - OTA already running");
       return true;
@@ -511,6 +530,23 @@ bool NRF52OTAController::handleCommand(const char *command, char reply[]) {
         strcpy(reply, "Err - too many args");
         return true;
       }
+    }
+
+    if (begin_retry) {
+      // Same size, same MD5, same ack cadence: this is the 'begin' already
+      // accepted, so it gets the answer the first one got and changes
+      // nothing. Anything else is a different transfer trying to start on top
+      // of this one.
+      if ((size_t) size_ul == _expected_size
+          && ack_every == _ack_every_chunks
+          && strcasecmp(md5, _md5) == 0) {
+        OTA_DEBUG_PRINTLN("begin repeated, nothing received yet: same answer");
+        strcpy(reply, "OK - OTA begin");
+      } else {
+        OTA_DEBUG_PRINTLN("begin rejected: OTA already running");
+        strcpy(reply, "Err - OTA already running");
+      }
+      return true;
     }
 
     if ((size_t) size_ul > nrf52OtaStageSize()) {
@@ -671,7 +707,9 @@ bool NRF52OTAController::writeChunk(size_t offset, const uint8_t *chunk, size_t 
     strcpy(reply, "Err - empty OTA chunk");
     return true;
   }
-  if (offset + chunk_len > _expected_size) {
+  // Written as two compares so a huge offset cannot wrap 'offset + chunk_len'
+  // around 32 bits and slip under the limit.
+  if (offset > _expected_size || chunk_len > _expected_size - offset) {
     OTA_DEBUG_PRINTLN("write rejected: overflow");
     strcpy(reply, "Err - OTA overflow");
     return true;

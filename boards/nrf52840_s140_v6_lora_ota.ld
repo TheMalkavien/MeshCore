@@ -45,7 +45,15 @@ __ota_stage_start  = 0x9A000;
 __ota_stage_end    = 0xEC000;
 __ota_record_page  = 0xEC000;
 
+/* First page of the UserData LittleFS (InternalFS). Fixed by the Adafruit core,
+   not by this script: it is only named here so the checks below can refer to
+   it. */
+__ota_userdata_start = 0xED000;
+
 ASSERT(__ota_stage_start >= __ota_app_limit, "OTA staging area overlaps the app region")
+ASSERT(__ota_stage_end > __ota_stage_start, "OTA staging area is empty or inverted")
+ASSERT(__ota_stage_end <= __ota_record_page, "OTA staging area overlaps the OTA record page")
+ASSERT(__ota_record_page + 0x1000 <= __ota_userdata_start, "OTA record page overlaps the InternalFS region")
 
 SECTIONS
 {

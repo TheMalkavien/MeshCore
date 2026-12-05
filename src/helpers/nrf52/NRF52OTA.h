@@ -41,6 +41,9 @@ public:
   bool handleCommand(const char *command, char reply[]);
   bool handleBinaryCommand(uint8_t opcode, const uint8_t *payload, size_t payload_len, char reply[]);
   bool isSleepInhibited() const;
+  // Expire an idle session without waiting for the next OTA command. Optional:
+  // meant to be called from the board's/main loop.
+  void tick();
 
 private:
   // Received segments inside the current staging block, sorted and disjoint
