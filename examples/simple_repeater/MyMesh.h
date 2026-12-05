@@ -36,6 +36,7 @@
 #include <helpers/TxtDataHelpers.h>
 #include <helpers/RegionMap.h>
 #include <helpers/RoutingPolicy.h>
+#include <helpers/radiolib/RXPowerSavingCLI.h>
 #include "RateLimiter.h"
 
 #ifdef WITH_BRIDGE
@@ -110,6 +111,12 @@ class MyMesh : public mesh::Mesh, public CommonCLICallbacks {
   float pending_bw;
   uint8_t pending_sf;
   uint8_t pending_cr;
+  // RX power saving. Kept in its own file rather than in NodePrefs. Until the user
+  // sets it (_rx_ps_user_set) the build default, if any, is left to the radio driver.
+  RxPowerSavingConfig _rx_ps;
+  bool _rx_ps_user_set;
+  float _radio_bw;      // SF/BW the radio currently runs (differs from _prefs under tempradio)
+  uint8_t _radio_sf;
   int  matching_peer_indexes[MAX_CLIENTS];
 #if defined(WITH_RS232_BRIDGE)
   RS232Bridge bridge;
@@ -127,6 +134,10 @@ class MyMesh : public mesh::Mesh, public CommonCLICallbacks {
   mesh::Packet* createSelfAdvert();
 
   File openAppend(const char* fname);
+  void applyRadioParams(float freq, float bw, uint8_t sf, uint8_t cr);
+  void applyRxPowerSaving();
+  void loadRxPowerSaving();
+  bool saveRxPowerSaving();
   bool isLooped(const mesh::Packet* packet, const uint8_t max_counters[]);
   bool telemHasChanged(ClientInfo* c);
 

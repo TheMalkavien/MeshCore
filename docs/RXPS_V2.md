@@ -14,6 +14,8 @@ measurements were performed for this port.
 - WisMesh Tag and T1000-E BLE/USB companions default to level 6, sender preamble 16.
 - RP2040 MLK_RP2040_LOWPOWER profiles enable the same RXPS geometry; an explicit
   RXPS_DEFAULT_ENABLED=0 disables it. MCU clock/voltage and OTA policy are preserved.
+  This build default is applied by the radio driver, refitted to each new SF/BW,
+  only until the firmware sets RXPS itself; a user setting is never overridden.
 - Heltec V3/V4 companion low-power defaults use level 6/preamble 16. Existing
   persisted levels, enable flags and preamble choices remain authoritative.
 - General repeaters retain continuous RX unless explicitly opted in. The ESP32
@@ -50,6 +52,14 @@ The integration's companions accept `get rxps` and
 through their existing CLI (`on` is `conservative`; `set rxps <n>` is `level <n>`).
 Preferences are serialized with the existing JSON format; legacy binary offsets
 are unchanged. `get rxps` reports desired/effective mode, errors and arm failures.
+
+The repeater accepts the same `get rxps` / `set rxps ...` commands, over serial
+and as an admin remote command. Its setting is stored in a separate `/rxps` file
+(the NodePrefs formats are unchanged) and is re-fitted to the SF/BW in force,
+`tempradio` included. Until a first `set rxps ...` there is no file and the build
+default, if any, applies; the first one - `set rxps off` included - takes over
+for good, across reboots. Room server and sensor firmware have no RXPS command:
+they only get the build default.
 
 The ESP32 branch retains its previous companion custom variables and serial
 syntax: `set rxps 6 16`, `set rxps off`, `get rxps`. It additionally reports the
