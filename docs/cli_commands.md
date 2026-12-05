@@ -210,6 +210,17 @@ Flags stay set until the node reboots or `clear stats` is run.
 
 ---
 
+### Flood retry stats (Repeater Only)
+**Usage:** `stats-flood`
+
+**Note:** Returns JSON: `{"trk":<tracked>,"ok":<confirmed>,"fail":<gave up>,"retry":<retransmits>,"loss":"<pct>%","leaf":<0|1>,"max":<flood.maxretry>}`
+
+**Note:** `trk` is the number of floods put under retry tracking, `ok` those a repeater further along was heard relaying, `fail` those nobody relayed. A flood evicted from the 8-slot table, or never transmitted within 30 s, stays in `trk` only. `loss` is `fail / (ok + fail)`.
+
+**Note:** `leaf` is `1` when the last 4 tracked floods all failed: the repeater then assumes nobody is downstream and stops retransmitting (each flood is sent once, and still tracked). The first relay heard sets it back to `0`.
+
+---
+
 ## Logging
 
 ### Begin capture of rx log to node storage
@@ -724,7 +735,29 @@ Refer to the node's manual for the correct settings to use.
 **Parameters:**
 - `state`: `0` (disable) or `1` (enable)
 
-**Default:** `0`
+**Default:** `0` (`1` on repeaters)
+
+---
+
+#### View or change the conditional flood retry parameters (Repeater Only)
+**Usage:**
+- `get flood`
+- `set flood.maxretry <count>`
+- `set flood.timeout <ms>`
+
+**Parameters:**
+- `count`: max retransmit attempts per tracked flood (0-10, `0` turns the feature off)
+- `ms`: minimum confirm window before the first retry (500-10000)
+
+**Default:** `flood.maxretry=3`, `flood.timeout=2500`
+
+**Note:** After sending or forwarding a flood, the repeater listens for a repeater further along relaying it: a copy that carries more hops than its own and has its own hash at its position in the path. If none is heard within the confirm window, the packet is retransmitted up to `flood.maxretry` times. The window is `max(flood.timeout, 8 x estimated airtime)` and starts when the packet has actually been transmitted, not when it was queued. Adverts and PATH packets are never retried.
+
+**Note:** A repeater at the edge of the mesh never hears a relay. After 4 floods in a row without one it stops retransmitting until a relay is heard again (see `leaf` in `stats-flood`).
+
+**Note:** Stored in `/other_prefs`, separate from the main preferences file. See `stats-flood` for counters.
+
+**Set by build flag:** `ENABLE_FLOOD_CONDITIONAL_RETRY` (set to `0` to compile the feature out), `FLOOD_RETRY_MAX_RETRANSMITS`, `FLOOD_RETRY_CONFIRM_WINDOW_MS`
 
 ---
 
