@@ -883,7 +883,7 @@ void TrackerMesh::pollTrackingCycle() {
   uint32_t live_age_secs = getLiveFixAgeSecs();
   bool sats_ok = (_min_sats == 0) || (gps_live_with_coords && gps.sats >= (int)_min_sats);
   bool age_ok = (_min_live_fix_age_secs == 0) || (gps_live_with_coords && live_age_secs >= _min_live_fix_age_secs);
-  bool gps_live_accepted = gps_live_with_coords && gps_fresh_for_cycle && (sats_ok || age_ok);
+  bool gps_live_accepted = gps_live_with_coords && gps_fresh_for_cycle && sats_ok && age_ok;
   if (gps_live_accepted) {
     uint32_t fix_elapsed_s = (uint32_t)((millis() - _tracking_started_millis) / 1000UL);
     float lat = (float)gps.raw_lat / 1000000.0f;
