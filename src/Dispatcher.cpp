@@ -157,6 +157,60 @@ void Dispatcher::loop() {
   checkSend();
 }
 
+#if defined(EVENT_DRIVEN_LOOP)
+uint32_t Dispatcher::getIdleWaitMillis() const {
+  const uint32_t now = _ms->getMillis();
+  uint32_t wait_ms = 2000;   // safety net: never block longer than this
+  int32_t d;
+
+  if (outbound != NULL) {    // transmitting: DIO1 reports completion, this is only the expiry
+    d = (int32_t)(outbound_expiry - now);
+    return d > 0 ? ((uint32_t)d < wait_ms ? (uint32_t)d : wait_ms) : 0;
+  }
+
+  // periodic noise floor calibration (always scheduled)
+  d = (int32_t)(next_floor_calib_time - now);
+  if (d <= 0) return 0;
+  if ((uint32_t)d < wait_ms) wait_ms = (uint32_t)d;
+
+  // periodic AGC reset (only when enabled)
+  if (getAGCResetInterval() > 0) {
+    d = (int32_t)(next_agc_reset_time - now);
+    if (d <= 0) return 0;
+    if ((uint32_t)d < wait_ms) wait_ms = (uint32_t)d;
+  }
+
+  // scheduled outbound (delayed TX) and delayed inbound (score-delayed RX) queues
+  uint32_t sched = _mgr->getNextOutboundSchedule();
+  if (sched != 0xFFFFFFFF) {
+    d = (int32_t)(sched - now);
+    if (d <= 0) {
+      // Already due, but the duty-cycle budget or a busy channel postponed the attempt:
+      // block until that retry time rather than spin.
+      d = (int32_t)(next_tx_time - now);
+      if (d <= 0) return 0;
+    }
+    if ((uint32_t)d < wait_ms) wait_ms = (uint32_t)d;
+  }
+  sched = _mgr->getNextInboundSchedule();
+  if (sched != 0xFFFFFFFF) {
+    d = (int32_t)(sched - now);
+    if (d <= 0) return 0;
+    if ((uint32_t)d < wait_ms) wait_ms = (uint32_t)d;
+  }
+
+  // subclass timers
+  const uint32_t app = nextAppWake(now);
+  if (app != 0) {
+    d = (int32_t)(app - now);
+    if (d <= 0) return 0;
+    if ((uint32_t)d < wait_ms) wait_ms = (uint32_t)d;
+  }
+
+  return wait_ms;
+}
+#endif
+
 bool Dispatcher::tryParsePacket(Packet* pkt, const uint8_t* raw, int len) {
   int i = 0;
 
