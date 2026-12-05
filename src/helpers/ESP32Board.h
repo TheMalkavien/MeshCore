@@ -89,6 +89,13 @@ public:
       return;
     }
 
+#if defined(EVENT_DRIVEN_LOOP)
+    // The event-driven profile blocks its loop and lets the SoC light-sleep by
+    // itself; a manual esp_light_sleep_start() here would only fight the DIO1
+    // wake handshake of ESP32EventLoop.
+    return;
+#endif
+
     // Configure timer wakeup
     if (secs > 0) {
       esp_sleep_enable_timer_wakeup(secs * 1000000ULL); // Wake up periodically to do scheduled jobs
