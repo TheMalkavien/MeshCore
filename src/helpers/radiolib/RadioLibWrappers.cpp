@@ -76,6 +76,7 @@ void RadioLibWrapper::publishNoiseFloor() {
     nf = -120;    // clamp to lower bound of -120dBi
   }
   _noise_floor = (int16_t)nf;
+  _floor_unfiltered = false;
   _floor_sample_sum = 0;
 
   #ifdef MESH_DEBUG_NOISE_FLOOR
@@ -118,11 +119,12 @@ void RadioLibWrapper::triggerNoiseFloorCalibrate(int threshold) {
   if (_num_floor_samples >= MIN_NOISE_FLOOR_SAMPLES) {
     publishNoiseFloor();    // short batch, but enough samples to mean something
   } else {
-    // Not even that. The stored floor is the thing blocking acceptance, so drop it and let the
-    // next batch converge unfiltered, the same way it does at boot.
+    // Not even that. The stored floor may be the thing blocking acceptance, so let the next
+    // batch converge unfiltered, the same way it does at boot. The published floor is kept
+    // until that batch replaces it: zeroing it would switch int.thresh off in the meantime.
     MESH_DEBUG_PRINTLN("RadioLibWrapper: noise floor batch starved (%d samples), reconverging",
                        (int)_num_floor_samples);
-    _noise_floor = 0;
+    _floor_unfiltered = true;
   }
   startFloorBatch();
 }
@@ -150,7 +152,7 @@ void RadioLibWrapper::loop() {
   if (_num_floor_samples < NUM_NOISE_FLOOR_SAMPLES) {
     if (state == STATE_RX && !isReceivingPacket()) {
       int rssi = getCurrentRSSI();
-      if (rssi < _noise_floor + SAMPLING_THRESHOLD) {  // only consider samples below current floor + sampling THRESHOLD
+      if (_floor_unfiltered || rssi < _noise_floor + SAMPLING_THRESHOLD) {  // only consider samples below current floor + sampling THRESHOLD
         _num_floor_samples++;
         _floor_sample_sum += rssi;
       }

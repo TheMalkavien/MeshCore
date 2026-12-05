@@ -30,6 +30,7 @@ protected:
   float packetScoreInt(float snr, int sf, int packet_len);
   virtual bool isReceivingPacket() =0;
   virtual bool lastRxHadCRC() { return true; }
+  bool _floor_unfiltered = false;   // starved batch: sample without the floor filter, keep the published floor
 
   /**
    * \returns  whether the busy state isReceivingPacket() just reported came from a valid
