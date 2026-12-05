@@ -76,8 +76,9 @@
   #define TRACKER_SLEEP_FLUSH_TIMEOUT_SECS 12
 #endif
 
+// 1 = verbose "[tracker ...]" traces on the serial console
 #ifndef TRACKER_SERIAL_DEBUG
-  #define TRACKER_SERIAL_DEBUG 1
+  #define TRACKER_SERIAL_DEBUG 0
 #endif
 
 // Room a CLI reply may use, NUL included. Remote commands are answered from a

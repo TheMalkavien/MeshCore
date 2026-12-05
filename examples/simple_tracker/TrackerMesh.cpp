@@ -853,6 +853,7 @@ void TrackerMesh::sendGroupText(const char* text) {
   int text_len = strlen((char*)&data[5]);
   if (text_len > TRACKER_GROUP_TEXT_MAX_LEN) {
     TRACKER_DBG("group text too long for packet (%d/%d), dropping", text_len, (int)TRACKER_GROUP_TEXT_MAX_LEN);
+    if (_dropped_reports < UINT16_MAX) _dropped_reports++;   // shown by 'tracker status'
     return;
   }
 
@@ -871,6 +872,7 @@ void TrackerMesh::sendGroupText(const char* text) {
     sendFlood(pkt, delay_millis, prefs ? prefs->path_hash_mode + 1 : 1);
   } else {
     TRACKER_DBG("group packet alloc failed");
+    if (_dropped_reports < UINT16_MAX) _dropped_reports++;
   }
 }
 

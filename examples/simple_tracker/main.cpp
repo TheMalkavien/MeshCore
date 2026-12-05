@@ -94,7 +94,9 @@ static void processSerialCommands() {
   TRACKER_DBG("cmd: %s", command);
   the_mesh.handleCommand(NULL, 0, command, reply);  // no sender over serial
   if (reply[0]) {
-    TRACKER_DBG("reply: %s", reply);
+    // the answer to a console command is not a debug trace
+    Serial.print("  -> ");
+    Serial.println(reply);
   }
   command[0] = 0;
 }

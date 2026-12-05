@@ -36,7 +36,7 @@
 #endif
 
 #ifndef HWT_GPS_DEBUG
-  #define HWT_GPS_DEBUG 1
+  #define HWT_GPS_DEBUG 0
 #endif
 
 #if HWT_GPS_DEBUG == 1

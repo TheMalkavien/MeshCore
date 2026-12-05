@@ -78,6 +78,7 @@ private:
   mesh::GroupChannel _group_channel;
   bool _group_ready = false;
   bool _group_psk_is_default = true;
+  uint16_t _dropped_reports = 0;   // reports not sent: too long for a packet, or no packet free
   char _group_name[GROUP_NAME_SIZE] = TRACKER_DEFAULT_GROUP_NAME;
   char _group_psk[GROUP_PSK_SIZE] = TRACKER_DEFAULT_GROUP_PSK;
   bool _ignore_external_power = false;

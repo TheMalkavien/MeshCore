@@ -13,7 +13,7 @@ bool TrackerMesh::handleCustomCommand(uint32_t sender_timestamp, char* command, 
 bool TrackerMesh::handleTrackerStatusCommand(char* command, char* reply) {
   if (strcmp(command, "tracker") == 0 || strcmp(command, "tracker status") == 0) {
     snprintf(reply, TRACKER_CLI_REPLY_SIZE,
-      "tracker: interval=%lus timeout=%lus sleep=%s fix=%s min_sats=%u min_age=%us group=%s tx=%s extpower=%s",
+      "tracker: interval=%lus timeout=%lus sleep=%s fix=%s min_sats=%u min_age=%us group=%s tx=%s extpower=%s drop=%u",
       (unsigned long)_interval_secs,
       (unsigned long)_gps_timeout_secs,
       _sleep_enabled ? "on" : "off",
@@ -22,7 +22,8 @@ bool TrackerMesh::handleTrackerStatusCommand(char* command, char* reply) {
       (unsigned)_min_live_fix_age_secs,
       _group_name,
       _group_ready ? "on" : "OFF(no key)",
-      _ignore_external_power ? "ignore" : "pause");
+      _ignore_external_power ? "ignore" : "pause",
+      (unsigned)_dropped_reports);
     return true;
   }
 
@@ -86,9 +87,9 @@ bool TrackerMesh::handleTrackerConfigCommand(char* command, char* reply) {
   }
 
   if (memcmp(command, "tracker sleep ", 14) == 0) {
-    if (memcmp(&command[14], "on", 2) == 0) {
+    if (strcmp(&command[14], "on") == 0) {
       _sleep_enabled = true;
-    } else if (memcmp(&command[14], "off", 3) == 0) {
+    } else if (strcmp(&command[14], "off") == 0) {
       _sleep_enabled = false;
     } else {
       strcpy(reply, "Error: use tracker sleep on|off");
@@ -103,9 +104,9 @@ bool TrackerMesh::handleTrackerConfigCommand(char* command, char* reply) {
   }
 
   if (memcmp(command, "tracker fix ", 12) == 0) {
-    if (memcmp(&command[12], "live", 4) == 0) {
+    if (strcmp(&command[12], "live") == 0) {
       _require_live_fix = true;
-    } else if (memcmp(&command[12], "cached", 6) == 0) {
+    } else if (strcmp(&command[12], "cached") == 0) {
       _require_live_fix = false;
     } else {
       strcpy(reply, "Error: use tracker fix live|cached");
@@ -142,13 +143,13 @@ bool TrackerMesh::handleTrackerConfigCommand(char* command, char* reply) {
   }
 
   if (memcmp(command, "tracker extpower ignore ", 24) == 0) {
-    if (memcmp(&command[24], "on", 2) == 0) {
+    if (strcmp(&command[24], "on") == 0) {
       _ignore_external_power = true;
       _external_power_paused = false;
       queueImmediateCycle("external-power-ignore");
       persistTrackerConfig();
       strcpy(reply, "OK");
-    } else if (memcmp(&command[24], "off", 3) == 0) {
+    } else if (strcmp(&command[24], "off") == 0) {
       _ignore_external_power = false;
       persistTrackerConfig();
       strcpy(reply, "OK");
