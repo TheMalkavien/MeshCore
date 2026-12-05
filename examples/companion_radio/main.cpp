@@ -621,6 +621,11 @@ void setup() {
   the_mesh.applyGpsPrefs();
 #endif
 
+#if TRACKER_HYBRID == 1
+  // loads the saved group name/key and schedules the first cycle: without it loop() never runs one
+  tracker_hybrid_task.begin();
+#endif
+
 #ifdef DISPLAY_CLASS
   ui_task.begin(disp, &sensors, the_mesh.getNodePrefs(), &interface_manager, &the_mesh, the_mesh.getBLEPin(), FIRMWARE_VERSION, FIRMWARE_BUILD_DATE);
   the_mesh.setListener(&ui_task);
