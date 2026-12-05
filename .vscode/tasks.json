@@ -19,7 +19,7 @@
   "tasks": [
     {
       "label": "Stack: check (read-only)",
-      "detail": "How far behind upstream, and would the 9 source branches still merge cleanly. Touches nothing.",
+      "detail": "How far behind upstream, and would the 11 source branches still merge cleanly. Touches nothing.",
       "type": "shell",
       "command": "./tools/restack.sh check",
       "problemMatcher": []
@@ -50,7 +50,7 @@
     },
     {
       "label": "Stack: push to origin",
-      "detail": "Force-pushes the 9 source branches and patch_public. Asks first, and cannot tell whether you built - if you did not, say no.",
+      "detail": "Force-pushes the 11 source branches and patch_public. Asks first, and cannot tell whether you built - if you did not, say no.",
       "type": "shell",
       "command": "./tools/restack.sh push",
       "problemMatcher": []
