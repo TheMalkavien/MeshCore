@@ -156,14 +156,16 @@ This document provides an overview of CLI commands that can be sent to MeshCore 
 
 **Serial Only:** Yes
 
-**Note:** Output format: `{"battery_mv":<mV>,"uptime_secs":<secs>,"errors":<flags>,"queue_len":<count>}`
+**Note:** Output format: `{"battery_mv":<mV>,"uptime_secs":<secs>,"errors":<flags>,"queue_len":<count>,"tx_fails":<count>}`
+
+**Note:** `tx_fails` counts transmits the radio refused to start since boot or the last `clear stats`. It is always the last field.
 
 **Note:** `errors` is a bitmask shown as "Debug flags" in the app's repeater status.
 
 | Value | Flag | Meaning |
 |-------|------|---------|
 | 1 | `ERR_EVENT_FULL` | A packet failed to send because the memory pool was full. |
-| 2 | `ERR_EVENT_CAD_TIMEOUT` | After waiting 4 seconds for a gap, a packet was transmitted into a busy network. |
+| 2 | `ERR_EVENT_CAD_TIMEOUT` | After waiting longer than one maximum-length packet can last (4 seconds or more, depending on the radio settings) for a gap, a packet was transmitted into a busy network. |
 | 4 | `ERR_EVENT_STARTRX_TIMEOUT` | The radio was out of receive mode for more than 8 seconds. |
 
 Flags stay set until the node reboots or `clear stats` is run.
