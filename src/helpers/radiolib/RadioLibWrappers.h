@@ -52,6 +52,7 @@ protected:
   void startFloorBatch();
   bool publishNoiseFloor();
   void noiseFloorCalibCheck();
+  void beginNoiseFloorCalib(unsigned long now);
   void endNoiseFloorCalib(unsigned long now);
   int16_t startReceiveMode();
   void stopReceiveDutyCycle();
