@@ -121,6 +121,13 @@ public:
 #endif
 
 inline bool rp2040_apply_clock_profile(uint32_t clock_mhz) {
+  // Already there: do nothing. set_sys_clock_khz() is not a no-op even for the frequency
+  // that is already running - it first parks clk_sys on the 48MHz USB PLL while it
+  // reprograms PLL_SYS. Re-applying the sleep profile would therefore run the core at
+  // 48MHz on the 0.90V it is already sitting at, every time sleep() is called again.
+  if (clock_get_hz(clk_sys) == clock_mhz * MHZ) {
+    return true;
+  }
   if (!set_sys_clock_khz(clock_mhz * KHZ, false)) {
     // Requested frequency not achievable: clk_sys is unchanged, so leave the
     // derived clocks alone rather than re-deriving them from a wrong base.
@@ -141,9 +148,24 @@ inline bool rp2040_apply_clock_profile(uint32_t clock_mhz) {
 }
 
 #ifdef MLK_RP2040_LOWPOWER
+// Settling time after raising the core voltage, before the clock may follow. Same figure
+// the SDK uses for its own regulator step (SYS_CLK_VREG_VOLTAGE_AUTO_ADJUST_DELAY_US).
+#ifndef RP2040_VREG_SETTLE_US
+  #define RP2040_VREG_SETTLE_US 1000
+#endif
+
+inline bool rp2040_in_sleep_profile() {
+  return clock_get_hz(clk_sys) == RP2040_SLEEP_CLOCK_MHZ * MHZ
+      && vreg_get_voltage() == VREG_VOLTAGE_0_90;
+}
+
 inline void rp2040_enter_sleep_profile() {
-  // Only drop core voltage if the clock actually came down; otherwise we'd under-volt
-  // the core while it is still running at the higher active frequency.
+  if (rp2040_in_sleep_profile()) {
+    return;   // nothing to redo; sleep() is called again and again while idle
+  }
+  // Clock first (the switch transits through 48MHz, still at the active voltage), and
+  // only drop the core voltage if the clock actually came down; otherwise we'd
+  // under-volt the core while it is still running at the higher active frequency.
   if (rp2040_apply_clock_profile(RP2040_SLEEP_CLOCK_MHZ)) {
     vreg_set_voltage(VREG_VOLTAGE_0_90);
   }
@@ -152,8 +174,13 @@ inline void rp2040_enter_sleep_profile() {
 
 inline void rp2040_restore_active_profile() {
 #ifdef MLK_RP2040_LOWPOWER
-  vreg_set_voltage(VREG_VOLTAGE_DEFAULT);
-  busy_wait_us(200);
+  // Voltage first, settled, then the clock (whose switch transits through 48MHz). Only
+  // ever raise it here: a voltage above the default is left alone rather than lowered
+  // ahead of a clock that may still be running fast.
+  if (vreg_get_voltage() < VREG_VOLTAGE_DEFAULT) {
+    vreg_set_voltage(VREG_VOLTAGE_DEFAULT);
+    busy_wait_us(RP2040_VREG_SETTLE_US);
+  }
 #endif
   rp2040_apply_clock_profile(RP2040_ACTIVE_CLOCK_MHZ);
 }
