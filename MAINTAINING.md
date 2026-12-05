@@ -378,10 +378,11 @@ git checkout -b feature/my-thing feature/core-enhancements
 ```
 then add it to `STACK` and `MERGE_ORDER` in
 [`tools/restack.sh`](tools/restack.sh) — that is the one list the CI reads back,
-so the merge order is never duplicated. Two lists in the workflow still have to
-be edited by hand, because GitHub needs them before it can run anything: the
-`on: push: branches:` trigger and the `build-branches` matrix. The `integrate`
-job warns if a branch is in `MERGE_ORDER` but missing from the trigger.
+so the merge order is never duplicated. One list in the workflow still has to
+be edited by hand, because GitHub needs it before it can run anything: the
+`build-branches` matrix. The `integrate` job warns if a branch is in
+`MERGE_ORDER` but no job builds or tests it on its own. The `on: push:` trigger
+is not one of those lists — see §7 for why a new branch does not belong in it.
 
 ---
 
@@ -420,10 +421,23 @@ is the right answer; they almost certainly do not need OTA or ping.
 
 ## 7. CI
 
-[`.github/workflows/stack-check.yml`](.github/workflows/stack-check.yml) runs on
-push to any source branch, **nightly**, and on demand. The nightly run is the
-point: upstream drift breaks the stack silently, and a push trigger alone would
-never notice.
+[`.github/workflows/stack-check.yml`](.github/workflows/stack-check.yml) runs
+**nightly**, on demand, and on push to `packaging/mlk-defaults` or
+`patch_public`. The nightly run is the point: upstream drift breaks the stack
+silently, and a push trigger alone would never notice.
+
+Only those two branches can trigger it on push. GitHub reads a workflow from the
+branch that was pushed, and the file lives on `packaging/mlk-defaults` (and on
+`patch_public`, through the merge) — a push to any other source branch finds no
+workflow and runs nothing, whatever the trigger lists. In practice nothing is
+missed: `restack.sh push` moves the whole set at once, those two included, and
+every run checks every branch. A branch pushed on its own, by hand, is not
+checked until the next nightly run or a manual one (**Actions → Patch stack →
+Run workflow**).
+
+The workflow has read-only access to the repository (`permissions: contents:
+read`), does not keep the checkout token, and the tree it passes between jobs
+carries no `.git`.
 
 | job | question it answers |
 |---|---|
