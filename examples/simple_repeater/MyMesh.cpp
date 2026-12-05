@@ -558,6 +558,10 @@ void MyMesh::loadRxPowerSaving() {
   memcpy(&_rx_ps.rx_us, &buf[5], 4);
   memcpy(&_rx_ps.sleep_us, &buf[9], 4);
   _rx_ps_user_set = true;
+
+  // The radio keeps the choice and fits it to the SF/BW of every setParams() from here on.
+  RxPowerSavingControl* control = rxPowerSavingControlOf(&radio_driver);
+  if (control) control->setRxPowerSavingConfig(_rx_ps);
 }
 
 bool MyMesh::saveRxPowerSaving() {
@@ -584,29 +588,29 @@ bool MyMesh::saveRxPowerSaving() {
   return ok;
 }
 
-// Fits the RXPS geometry to the SF/BW the radio now runs and, when the user has made a
-// choice, puts it in force. The periods are a function of SF/BW, so this follows every
-// setParams(). A level that cannot duty-cycle at this SF/BW runs continuous RX, but the
-// stored choice is kept: it comes back when `tempradio` reverts.
-void MyMesh::applyRxPowerSaving() {
+// `get rxps` / `set rxps ...`. The geometry is a function of the SF/BW the radio runs
+// right now, which under `tempradio` is not the one in _prefs: ask the radio.
+void MyMesh::handleRxPowerSavingCommand(const char* command, char* reply, size_t reply_size) {
   RxPowerSavingControl* control = rxPowerSavingControlOf(&radio_driver);
-  RxPowerSavingConfig cfg = _rx_ps;
-  normalizeRxPowerSavingConfig(&cfg, _radio_sf, _radio_bw, rxPowerSavingCaptureCost(control),
-                               rxPowerSavingTransition(control));
-  _rx_ps.level = cfg.level;
-  _rx_ps.preamble = cfg.preamble;
-  _rx_ps.rx_us = cfg.rx_us;
-  _rx_ps.sleep_us = cfg.sleep_us;
-  if (_rx_ps_user_set && control) {
-    control->setRxPowerSaving(cfg.enabled != 0, cfg.rx_us, cfg.sleep_us);
-  }
-}
+  uint8_t sf = _prefs.sf;
+  float bw = _prefs.bw;
+  if (control) control->getRxPowerSavingRadioParams(&sf, &bw);
 
-void MyMesh::applyRadioParams(float freq, float bw, uint8_t sf, uint8_t cr) {
-  radio_driver.setParams(freq, bw, sf, cr);
-  _radio_bw = bw;
-  _radio_sf = sf;
-  applyRxPowerSaving();
+  if (strcmp(command, "get rxps") == 0) {
+    // Report the periods as fitted to this SF/BW, but the user's on/off as chosen: a level
+    // that cannot duty-cycle here shows as desired=on, effective=continuous.
+    RxPowerSavingConfig cfg = _rx_ps;
+    normalizeRxPowerSavingConfig(&cfg, sf, bw, rxPowerSavingCaptureCost(control),
+                                 rxPowerSavingTransition(control));
+    cfg.enabled = _rx_ps.enabled;
+    RXPowerSavingCLI::get(&cfg, control, sf, bw, reply, reply_size);
+  } else if (RXPowerSavingCLI::set(command + 9, sf, bw, &_rx_ps, control, reply, reply_size)) {
+    _rx_ps_user_set = true;   // from now on the build default no longer applies
+    if (control) control->setRxPowerSavingConfig(_rx_ps);
+    if (!saveRxPowerSaving()) {
+      snprintf(reply, reply_size, "ERROR: applied, but not saved");
+    }
+  }
 }
 
 File MyMesh::openAppend(const char *fname) {
@@ -1115,9 +1119,6 @@ MyMesh::MyMesh(mesh::MainBoard &board, mesh::Radio &radio, mesh::MillisecondCloc
   dirty_contacts_expiry = 0;
   last_read_time = 0;
   set_radio_at = revert_radio_at = 0;
-  _rx_ps_user_set = false;
-  _radio_bw = 0;
-  _radio_sf = 0;
   _logging = false;
   region_load_active = false;
   recv_pkt_region = NULL;
@@ -1216,8 +1217,8 @@ void MyMesh::begin(FILESYSTEM *fs) {
   }
 #endif
 
-  loadRxPowerSaving();
-  applyRadioParams(_prefs.freq, _prefs.bw, _prefs.sf, _prefs.cr);
+  loadRxPowerSaving();   // a saved choice is handed to the radio, which fits it in setParams()
+  radio_driver.setParams(_prefs.freq, _prefs.bw, _prefs.sf, _prefs.cr);
   radio_driver.setTxPower(_prefs.tx_power_dbm);
 
   radio_driver.setRxBoostedGainMode(_prefs.rx_boosted_gain);
@@ -1484,17 +1485,8 @@ void MyMesh::handleCommand(uint32_t sender_timestamp, char *command, char *reply
 
   // RXPS first: the other stack branches append their commands at the tail of
   // this chain, and two branches adding at the same spot conflict when merged.
-  if (strcmp(command, "get rxps") == 0) {
-    RXPowerSavingCLI::get(&_rx_ps, rxPowerSavingControlOf(&radio_driver), _radio_sf, _radio_bw,
-                          reply, CLI_REPLY_SIZE - prefix_len);
-  } else if (strncmp(command, "set rxps ", 9) == 0) {
-    if (RXPowerSavingCLI::set(command + 9, _radio_sf, _radio_bw, &_rx_ps,
-                              rxPowerSavingControlOf(&radio_driver), reply, CLI_REPLY_SIZE - prefix_len)) {
-      _rx_ps_user_set = true;   // from now on the build default no longer applies
-      if (!saveRxPowerSaving()) {
-        snprintf(reply, CLI_REPLY_SIZE - prefix_len, "ERROR: applied, but not saved");
-      }
-    }
+  if (strcmp(command, "get rxps") == 0 || strncmp(command, "set rxps ", 9) == 0) {
+    handleRxPowerSavingCommand(command, reply, CLI_REPLY_SIZE - prefix_len);
   } else
   // handle ACL related commands
   if (memcmp(command, "setperm ", 8) == 0) {   // format:  setperm {pubkey-hex} {permissions-int8}
@@ -1567,13 +1559,13 @@ void MyMesh::loop() {
 
   if (set_radio_at && millisHasNowPassed(set_radio_at)) { // apply pending (temporary) radio params
     set_radio_at = 0;                                     // clear timer
-    applyRadioParams(pending_freq, pending_bw, pending_sf, pending_cr);
+    radio_driver.setParams(pending_freq, pending_bw, pending_sf, pending_cr);
     MESH_DEBUG_PRINTLN("Temp radio params");
   }
 
   if (revert_radio_at && millisHasNowPassed(revert_radio_at)) { // revert radio params to orig
     revert_radio_at = 0;                                        // clear timer
-    applyRadioParams(_prefs.freq, _prefs.bw, _prefs.sf, _prefs.cr);
+    radio_driver.setParams(_prefs.freq, _prefs.bw, _prefs.sf, _prefs.cr);
     MESH_DEBUG_PRINTLN("Radio params restored");
   }
 

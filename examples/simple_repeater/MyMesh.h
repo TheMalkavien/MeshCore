@@ -91,6 +91,11 @@ class MyMesh : public mesh::Mesh, public CommonCLICallbacks {
   uint8_t reply_data[MAX_PACKET_PAYLOAD];
   uint8_t reply_path[MAX_PATH_SIZE];
   uint8_t reply_path_len;
+  // RX power saving. Kept in its own file rather than in NodePrefs. Until the user sets
+  // it (_rx_ps_user_set) the build default, if any, is left to the radio driver; after
+  // that the driver holds the choice and refits it to every new SF/BW by itself.
+  RxPowerSavingConfig _rx_ps;
+  bool _rx_ps_user_set = false;
   TransportKeyStore key_store;
   RegionMap region_map, temp_map;
   RegionEntry* load_stack[8];
@@ -107,12 +112,6 @@ class MyMesh : public mesh::Mesh, public CommonCLICallbacks {
 #endif
   CayenneLPP telemetry;
   unsigned long set_radio_at, revert_radio_at;
-  // RX power saving. Kept in its own file rather than in NodePrefs. Until the user
-  // sets it (_rx_ps_user_set) the build default, if any, is left to the radio driver.
-  RxPowerSavingConfig _rx_ps;
-  bool _rx_ps_user_set;
-  float _radio_bw;      // SF/BW the radio currently runs (differs from _prefs under tempradio)
-  uint8_t _radio_sf;
   float pending_freq;
   float pending_bw;
   uint8_t pending_sf;
@@ -134,9 +133,8 @@ class MyMesh : public mesh::Mesh, public CommonCLICallbacks {
   mesh::Packet* createSelfAdvert();
 
   File openAppend(const char* fname);
-  void applyRadioParams(float freq, float bw, uint8_t sf, uint8_t cr);
-  void applyRxPowerSaving();
   void loadRxPowerSaving();
+  void handleRxPowerSavingCommand(const char* command, char* reply, size_t reply_size);
   bool saveRxPowerSaving();
   bool isLooped(const mesh::Packet* packet, const uint8_t max_counters[]);
   bool telemHasChanged(ClientInfo* c);

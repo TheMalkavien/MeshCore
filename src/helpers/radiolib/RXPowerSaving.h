@@ -222,6 +222,19 @@ public:
     (void)sleep_us;
     return !enabled;
   }
+  // Hands the radio a whole configuration to keep: unlike the raw periods above, it is
+  // fitted again to the SF/BW of every later change of radio parameters, so the caller
+  // does not have to follow them. A level that cannot duty-cycle at some SF/BW runs
+  // continuous RX there and comes back when the parameters do.
+  virtual bool setRxPowerSavingConfig(const RxPowerSavingConfig& config) {
+    return !config.enabled;
+  }
+  // SF/BW the radio currently runs, when it knows them; sf/bw are left untouched otherwise.
+  virtual bool getRxPowerSavingRadioParams(uint8_t* sf, float* bw) const {
+    (void)sf;
+    (void)bw;
+    return false;
+  }
   virtual RxPowerSavingStatus getRxPowerSavingStatus() const { return {}; }
   virtual bool isRxPowerSavingCalibrationActive() const { return false; }
 
