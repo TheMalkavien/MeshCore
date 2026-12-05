@@ -48,6 +48,8 @@ private:
     long raw_alt = 0;
     long raw_speed = LONG_MIN;
     long raw_course = LONG_MIN;
+    bool has_last_fix = false;          // provider keeps a timestamped last-fix snapshot
+    unsigned long last_fix_at = 0;      // millis() when that fix was stored
   };
 
   static const uint32_t TRACKER_CONFIG_MAGIC = 0x544B5231UL;
@@ -110,8 +112,10 @@ private:
   bool decodeGroupSecret(const char* input, uint8_t* out_secret, int& out_len, char* canonical_b64, size_t canonical_b64_len);
   bool configureGroupChannel(const char* key_input, char* canonical_b64 = NULL, size_t canonical_b64_len = 0);
 
-  void sendTrackerFixJson(float lat, float lon, float alt, int sats, bool speed_ok, float speed_kmh, bool course_ok, float course_deg, const char* fix_mode, uint32_t fix_secs);
+  void sendTrackerFixJson(float lat, float lon, float alt, int sats, bool speed_ok, float speed_kmh, bool course_ok, float course_deg, bool cached, uint32_t cached_age_secs, uint32_t fix_secs);
   void sendTrackerEventJson(const char* event_name, const char* reason = NULL);
+  const char* groupSenderName();
+  bool groupTextFits(const char* text);
   void sendGroupText(const char* text);
   void enterTrackerSleep(uint32_t secs);
   void scheduleNextCycle();

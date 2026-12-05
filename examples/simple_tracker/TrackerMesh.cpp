@@ -233,6 +233,9 @@ TrackerMesh::GPSState TrackerMesh::getGPSState() const {
     s.raw_alt = s.location->getAltitude();
     s.raw_speed = s.location->getSpeed();
     s.raw_course = s.location->getCourse();
+    LocationProvider::LastFix last = s.location->getLastFix();
+    s.has_last_fix = last.valid;
+    s.last_fix_at = last.acquiredAt;
   }
   return s;
 }
@@ -588,8 +591,7 @@ bool TrackerMesh::configureGroupChannel(const char* key_input, char* canonical_b
   return false;
 }
 
-void TrackerMesh::sendTrackerFixJson(float lat, float lon, float alt, int sats, bool speed_ok, float speed_kmh, bool course_ok, float course_deg, const char* fix_mode, uint32_t fix_secs) {
-  (void)fix_mode;
+void TrackerMesh::sendTrackerFixJson(float lat, float lon, float alt, int sats, bool speed_ok, float speed_kmh, bool course_ok, float course_deg, bool cached, uint32_t cached_age_secs, uint32_t fix_secs) {
   char sats_txt[12];
   char speed_txt[16];
   char course_txt[16];
@@ -625,17 +627,43 @@ void TrackerMesh::sendTrackerFixJson(float lat, float lon, float alt, int sats, 
   trackerBuildEnvExtrasJson(extras_json, sizeof(extras_json));
 
   char text[TRACKER_GROUP_TEXT_BUFFER];
-  snprintf(text, sizeof(text),
-    "{\"lat\":%.6f,\"lon\":%.6f,\"alt\":%.1f,\"sat\":%s,\"spd\":%s,\"dir\":%s,\"fix_s\":%lu,\"bat\":%s%s}",
-    lat,
-    lon,
-    alt,
-    sats_txt,
-    speed_txt,
-    course_txt,
-    (unsigned long)fix_secs,
-    batt_txt,
-    extras_json);
+  // Second pass drops the optional sensor extras if the report would not fit in one packet.
+  for (int pass = 0; pass < 2; pass++) {
+    const char* extras = (pass == 0) ? extras_json : "";
+    if (cached) {
+      // Not a fix from this cycle: say so explicitly. sat/spd/dir are unknown and left out
+      // to keep room for the marker; "age" is seconds since that fix, when known.
+      char age_txt[24];
+      age_txt[0] = 0;
+      if (cached_age_secs != UINT32_MAX) {
+        snprintf(age_txt, sizeof(age_txt), ",\"age\":%lu", (unsigned long)cached_age_secs);
+      }
+      snprintf(text, sizeof(text),
+        "{\"lat\":%.6f,\"lon\":%.6f,\"alt\":%.1f,\"fix\":\"cached\"%s,\"fix_s\":%lu,\"bat\":%s%s}",
+        lat,
+        lon,
+        alt,
+        age_txt,
+        (unsigned long)fix_secs,
+        batt_txt,
+        extras);
+    } else {
+      snprintf(text, sizeof(text),
+        "{\"lat\":%.6f,\"lon\":%.6f,\"alt\":%.1f,\"sat\":%s,\"spd\":%s,\"dir\":%s,\"fix_s\":%lu,\"bat\":%s%s}",
+        lat,
+        lon,
+        alt,
+        sats_txt,
+        speed_txt,
+        course_txt,
+        (unsigned long)fix_secs,
+        batt_txt,
+        extras);
+    }
+    if (groupTextFits(text)) {
+      break;
+    }
+  }
   sendGroupText(text);
 }
 
@@ -670,6 +698,20 @@ void TrackerMesh::sendTrackerEventJson(const char* event_name, const char* reaso
   sendGroupText(text);
 }
 
+const char* TrackerMesh::groupSenderName() {
+  NodePrefs* prefs = getNodePrefs();
+  if (prefs && prefs->node_name[0]) {
+    return prefs->node_name;
+  }
+  return "tracker";
+}
+
+// true if "<sender>: <text>" fits in one group datagram
+bool TrackerMesh::groupTextFits(const char* text) {
+  size_t total = strlen(groupSenderName()) + 2 + strlen(text);
+  return total <= (size_t)TRACKER_GROUP_TEXT_MAX_LEN && total < (size_t)TRACKER_GROUP_TEXT_BUFFER;
+}
+
 void TrackerMesh::sendGroupText(const char* text) {
   if (!_group_ready) {
     TRACKER_DBG("skip group send: group not ready for '%s' (set tracker group.psk ...)", _group_name);
@@ -678,11 +720,8 @@ void TrackerMesh::sendGroupText(const char* text) {
 
   uint8_t data[5 + TRACKER_GROUP_TEXT_BUFFER];
   uint32_t timestamp = getRTCClock()->getCurrentTimeUnique();
-  const char* sender_name = "tracker";
+  const char* sender_name = groupSenderName();
   NodePrefs* prefs = getNodePrefs();
-  if (prefs && prefs->node_name[0]) {
-    sender_name = prefs->node_name;
-  }
   memcpy(data, &timestamp, 4);
   data[4] = 0;
 
@@ -827,62 +866,50 @@ void TrackerMesh::pollTrackingCycle() {
   bool gps_live_fix = gps.valid;
   bool live_coords_ok = !(gps.raw_lat == 0 && gps.raw_lon == 0);
   bool gps_live_with_coords = gps_live_fix && live_coords_ok;
+  // A position only counts for this cycle if it was obtained during this cycle.
+  // Providers report the coordinates of their last stored fix, and isValid() can already be
+  // true (e.g. on a valid RMC, before a GGA with satellites refreshes that fix): so "valid"
+  // alone does not mean the coordinates are new. The fix time is what tells.
   bool gps_fresh_for_cycle = true;
-  if (_cycle_has_gps_snapshot) {
+  if (gps.has_last_fix) {
+    gps_fresh_for_cycle = (int32_t)(gps.last_fix_at - _tracking_started_millis) >= 0;
+  } else if (_cycle_has_gps_snapshot) {
     gps_fresh_for_cycle =
       (gps.timestamp != _cycle_start_gps_ts) ||
       (gps.raw_lat != _cycle_start_raw_lat) ||
       (gps.raw_lon != _cycle_start_raw_lon);
   }
-  updateLiveFixState(gps_live_with_coords);
+  updateLiveFixState(gps_live_with_coords && gps_fresh_for_cycle);
   uint32_t live_age_secs = getLiveFixAgeSecs();
   bool sats_ok = (_min_sats == 0) || (gps_live_with_coords && gps.sats >= (int)_min_sats);
   bool age_ok = (_min_live_fix_age_secs == 0) || (gps_live_with_coords && live_age_secs >= _min_live_fix_age_secs);
-  bool gps_cached_fix = (!_require_live_fix) && hasStoredPosition();
   bool gps_live_accepted = gps_live_with_coords && gps_fresh_for_cycle && (sats_ok || age_ok);
-  if (gps_live_accepted || gps_cached_fix) {
+  if (gps_live_accepted) {
     uint32_t fix_elapsed_s = (uint32_t)((millis() - _tracking_started_millis) / 1000UL);
-    float lat = gps_live_accepted ? ((float)gps.raw_lat / 1000000.0f) : sensors.node_lat;
-    float lon = gps_live_accepted ? ((float)gps.raw_lon / 1000000.0f) : sensors.node_lon;
-    float alt = gps_live_accepted ? ((float)gps.raw_alt / 1000.0f) : sensors.node_altitude;
-    int report_sats = gps_live_accepted ? gps.sats : -1;
-    bool speed_ok = gps_live_accepted && gpsSpeedValid(gps.raw_speed);
-    bool course_ok = gps_live_accepted && gpsCourseValid(gps.raw_course);
+    float lat = (float)gps.raw_lat / 1000000.0f;
+    float lon = (float)gps.raw_lon / 1000000.0f;
+    float alt = (float)gps.raw_alt / 1000.0f;
+    bool speed_ok = gpsSpeedValid(gps.raw_speed);
+    bool course_ok = gpsCourseValid(gps.raw_course);
     float speed_kmh = speed_ok ? gpsSpeedKmh(gps.raw_speed) : 0.0f;
     float course_deg = course_ok ? gpsCourseDeg(gps.raw_course) : 0.0f;
-    char speed_txt[12];
-    char course_txt[12];
-    if (speed_ok) {
-      snprintf(speed_txt, sizeof(speed_txt), "%.1f", speed_kmh);
-    } else {
-      StrHelper::strncpy(speed_txt, "n/a", sizeof(speed_txt));
-    }
-    if (course_ok) {
-      snprintf(course_txt, sizeof(course_txt), "%.1f", course_deg);
-    } else {
-      StrHelper::strncpy(course_txt, "n/a", sizeof(course_txt));
-    }
 
-    TRACKER_DBG("gps position ready (%s fix): lat=%.6f lon=%.6f sats=%d spd=%s km/h dir=%s deg",
-      gps_live_accepted ? "live" : "cached",
+    TRACKER_DBG("gps position ready (live fix): lat=%.6f lon=%.6f sats=%d",
       lat,
       lon,
-      report_sats,
-      speed_txt,
-      course_txt);
-    if (gps_live_accepted) {
-      syncRTCFromGPS(gps);
-    }
+      gps.sats);
+    syncRTCFromGPS(gps);
     sendTrackerFixJson(
       lat,
       lon,
       alt,
-      report_sats,
+      gps.sats,
       speed_ok,
       speed_kmh,
       course_ok,
       course_deg,
-      gps_live_accepted ? "live" : "cached",
+      false,
+      0,
       fix_elapsed_s);
     completeTrackingCycle();
     return;
@@ -929,7 +956,32 @@ void TrackerMesh::pollTrackingCycle() {
       _require_live_fix ? "live" : "cached");
   }
   if (millisHasNowPassed(_tracking_started_millis + timeout_millis)) {
-    sendTrackerEventJson("timeout", "no_qualified_fix");
+    if (!_require_live_fix && hasStoredPosition()) {
+      // 'cached' mode: no fix during this cycle, fall back to the last known position
+      // and flag it as such, with its age when the provider knows it.
+      uint32_t cached_age_secs = UINT32_MAX;
+      if (gps.has_last_fix) {
+        cached_age_secs = (uint32_t)(millis() - gps.last_fix_at) / 1000UL;
+      }
+      TRACKER_DBG("gps timeout: sending cached position lat=%.6f lon=%.6f age=%lds",
+        sensors.node_lat,
+        sensors.node_lon,
+        cached_age_secs == UINT32_MAX ? -1L : (long)cached_age_secs);
+      sendTrackerFixJson(
+        sensors.node_lat,
+        sensors.node_lon,
+        sensors.node_altitude,
+        -1,
+        false,
+        0.0f,
+        false,
+        0.0f,
+        true,
+        cached_age_secs,
+        (uint32_t)((millis() - _tracking_started_millis) / 1000UL));
+    } else {
+      sendTrackerEventJson("timeout", "no_qualified_fix");
+    }
     completeTrackingCycle();
     return;
   }
