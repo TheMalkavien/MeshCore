@@ -112,6 +112,14 @@ void RadioLibWrapper::powerOff() {
 
 void RadioLibWrapper::triggerNoiseFloorCalibrate(int threshold) {
   _threshold = threshold;
+
+  // While the receiver is duty-cycled nothing samples in the background (the chip is asleep
+  // most of the time), so a batch started here could only starve. The periodic RXPS
+  // calibration, which leaves the duty cycle to sample, is the one source of the floor in
+  // that mode and runs its own batch: leave it alone. The same goes for the short gaps
+  // (transmit, RX restart) in which the duty cycle is merely not armed yet.
+  if (_rx_ps_armed || _nf_calib_active || (_rx_ps_enabled && !isInRecvMode())) return;
+
   if (_num_floor_samples >= NUM_NOISE_FLOOR_SAMPLES) {  // previous batch is complete
     startFloorBatch();
     return;
@@ -241,8 +249,19 @@ void RadioLibWrapper::noiseFloorCalibCheck() {
 }
 
 void RadioLibWrapper::endNoiseFloorCalib(unsigned long now) {
-  if (_num_floor_samples >= MIN_NOISE_FLOOR_SAMPLES) publishNoiseFloor();
-  else { _noise_floor = 0; startFloorBatch(); }
+  if (_num_floor_samples >= MIN_NOISE_FLOOR_SAMPLES) {
+    publishNoiseFloor();
+  } else {
+    // Starved (channel busy, or the floor rose past the sampling filter). Same policy as a
+    // starved background batch: keep the published floor and let the next calibration
+    // sample unfiltered, rather than switch int.thresh off with a zero until then.
+    _floor_unfiltered = true;
+  }
+  // Close the batch. Left part-filled it would be resumed by loop() - with its sum already
+  // cleared - as soon as the radio went back to continuous RX (RXPS turned off, arming
+  // failed, OTA session). The next trigger then starts a clean one.
+  _num_floor_samples = NUM_NOISE_FLOOR_SAMPLES;
+  _floor_sample_sum = 0;
   _nf_calib_active = false;
   _nf_last_calib = now;
   if (!isPacketPendingOrReceiving()) requestRestartRecv();
