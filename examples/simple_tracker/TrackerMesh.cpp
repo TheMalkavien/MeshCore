@@ -208,7 +208,11 @@ void TrackerMesh::loop() {
       #if TRACKER_SLEEP_RADIO_POWEROFF == 1
       trackerRadioWakeFromSleep(radio_driver, 0);
       #endif
-      queueImmediateCycle("idle-wake");
+      // No cycle is forced here: board.sleep() can return early (on any interrupt without
+      // NRF52_SLEEP_STRICT_WAKE, on the button or VBUS with it). The cycle starts when
+      // _next_measure_millis is reached; until then the next loop() goes back to sleep.
+      // A button press asks for a cycle through the peripherals, VBUS through the
+      // external power policy.
       if (log_idle_sleep) {
         TRACKER_DBG("idle wake");
       }

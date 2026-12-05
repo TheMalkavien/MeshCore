@@ -26,8 +26,12 @@ static void disconnect_callback(uint16_t conn_handle, uint8_t reason) {
   MESH_DEBUG_PRINTLN("BLE client disconnected");
 }
 
+// Timed wake-up from sleep(secs): RTC2 and its interrupt handler are only taken by builds
+// that ask for it with NRF52_SLEEP_STRICT_WAKE. Other builds keep the upstream behaviour
+// (sleep() ignores secs and returns on any interrupt) and leave RTC2 alone.
 // RTC2_IRQn is a CMSIS enum value, not a preprocessor macro.
-#if defined(NRF_RTC2)
+#if defined(NRF52_SLEEP_STRICT_WAKE) && defined(NRF_RTC2)
+  #define NRF52_SLEEP_RTC2_WAKE 1
 namespace {
 volatile bool g_nrf52_sleep_rtc_fired = false;
 bool g_nrf52_sleep_rtc_initialized = false;
@@ -430,11 +434,14 @@ void NRF52Board::sleep(uint32_t secs) {
   NVIC_ClearPendingIRQ(FPU_IRQn);
   #endif
 
-  // nRF52 sleeps in SYSTEM_ON and wakes on any interrupt.
-  // If secs > 0 and RTC2 is available, we also arm a periodic RTC wake-up.
+  // On nRF52, we use event-driven sleep instead of timed sleep
+  // The 'secs' parameter is ignored - we wake on any interrupt
+  // (with NRF52_SLEEP_STRICT_WAKE: secs > 0 also arms an RTC2 wake-up, and sleep() only
+  // returns on that timer, its deadline, the wake button or VBUS)
   uint8_t sd_enabled = 0;
   sd_softdevice_is_enabled(&sd_enabled);
 
+  #if defined(NRF52_SLEEP_STRICT_WAKE)
   uint32_t wake_deadline_ms = 0;
   if (secs > 0) {
     uint64_t delta_ms = (uint64_t)secs * 1000ULL;
@@ -442,11 +449,9 @@ void NRF52Board::sleep(uint32_t secs) {
     wake_deadline_ms = millis() + (uint32_t)delta_ms;
   }
 
-  #if defined(NRF_RTC2)
+    #if defined(NRF52_SLEEP_RTC2_WAKE)
   if (secs > 0) nrf52_sleep_timer_arm(secs);
-  #endif
-
-  #if defined(NRF52_SLEEP_STRICT_WAKE)
+    #endif
     #if defined(NRF52_SLEEP_WAKE_BTN_PIN) && (NRF52_SLEEP_WAKE_BTN_PIN >= 0)
   nrf52_sleep_button_prepare();
     #endif
@@ -480,7 +485,7 @@ void NRF52Board::sleep(uint32_t secs) {
       bool wake_from_deadline = false;
       bool wake_from_button = false;
       bool wake_from_vbus = false;
-    #if defined(NRF_RTC2)
+    #if defined(NRF52_SLEEP_RTC2_WAKE)
       wake_from_timer = (secs > 0) && g_nrf52_sleep_rtc_fired;
     #endif
       wake_from_deadline = (secs > 0) && ((int32_t)(millis() - wake_deadline_ms) >= 0);
@@ -498,7 +503,7 @@ void NRF52Board::sleep(uint32_t secs) {
   }
   #endif
 
-  #if defined(NRF_RTC2)
+  #if defined(NRF52_SLEEP_RTC2_WAKE)
   if (secs > 0) nrf52_sleep_timer_disarm();
   #endif
 }
