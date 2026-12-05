@@ -242,7 +242,7 @@ void CommonCLI::handleCommand(uint32_t sender_timestamp, char* command, char* re
       strcpy(reply, "Waking UP ESP32Flasher to flash the firmware.");
     }
 #endif
-    else if (memcmp(command, "start ota", 9) == 0) {
+    else if (memcmp(command, "start ota", 9) == 0 && (command[9] == 0 || command[9] == ' ')) {   // exact word, like 'ota' below
       if (!_board->startOTAUpdate(_prefs->node_name, reply)) {
         strcpy(reply, "Error");
       }
@@ -294,6 +294,10 @@ void CommonCLI::handleCommand(uint32_t sender_timestamp, char* command, char* re
       uint8_t cr  = num > 3 ? atoi(parts[3]) : 0;
       int temp_timeout_mins  = num > 4 ? atoi(parts[4]) : 0;
       bool for_ota = num > 5 && strcmp(parts[5], "ota") == 0;
+      // Clamp rather than reject, so no value a client sends today starts failing:
+      // the callbacks turn this into milliseconds, which overflows an int (and the
+      // signed millis comparison) for absurd values. The reply reports what applies.
+      if (temp_timeout_mins > TEMP_RADIO_MAX_TIMEOUT_MINS) temp_timeout_mins = TEMP_RADIO_MAX_TIMEOUT_MINS;
       if (freq >= 150.0f && freq <= 2500.0f && sf >= 5 && sf <= 12 && cr >= 5 && cr <= 8 && bw >= 7.0f && bw <= 500.0f && temp_timeout_mins > 0) {
         _callbacks->applyTempRadioParams(freq, bw, sf, cr, temp_timeout_mins);
         _callbacks->setTempRadioForOta(for_ota);

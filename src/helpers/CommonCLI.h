@@ -18,6 +18,13 @@
 // caller is expected to provide.
 #define CLI_REPLY_SIZE        160
 
+// Longest 'tempradio' duration, in minutes; larger requests are clamped to it.
+// 24 h is far above what any client asks for (20 by default, a few hours at
+// most) and keeps the millisecond deadline well inside 31 bits.
+#ifndef TEMP_RADIO_MAX_TIMEOUT_MINS
+  #define TEMP_RADIO_MAX_TIMEOUT_MINS  1440
+#endif
+
 #define ADVERT_LOC_NONE       0
 #define ADVERT_LOC_SHARE      1
 #define ADVERT_LOC_PREFS      2
