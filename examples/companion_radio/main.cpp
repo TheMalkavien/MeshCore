@@ -268,9 +268,30 @@ class TrackerHybridTask {
     return resolveTrackerChannel(channel);
   }
 
+  // the well-known key of the "Public" channel (izOH6cXN6mrJ5e26oRXNcg==), alone or zero-padded
+  static bool isPublicChannel(const mesh::GroupChannel& ch) {
+    static const uint8_t public_key[16] = {
+      0x8b, 0x33, 0x87, 0xe9, 0xc5, 0xcd, 0xea, 0x6a, 0xc9, 0xe5, 0xed, 0xba, 0xa1, 0x15, 0xcd, 0x72
+    };
+    if (memcmp(ch.secret, public_key, sizeof(public_key)) != 0) {
+      return false;
+    }
+    for (size_t i = sizeof(public_key); i < sizeof(ch.secret); i++) {
+      if (ch.secret[i] != 0) {
+        return false;
+      }
+    }
+    return true;
+  }
+
   void sendTrackerText(const char* text) {
     ChannelDetails channel;
     if (!ensureTrackerChannel(channel)) {
+      return;   // no private channel configured (no default key): nothing is sent
+    }
+    // Same rule as simple_tracker: positions are never sent on the Public channel, whether
+    // the group name points at it or its key was given as the tracker key.
+    if (isPublicChannel(channel.channel)) {
       return;
     }
 
@@ -304,14 +325,22 @@ class TrackerHybridTask {
 
   void pollTrackingCycle() {
 #if ENV_INCLUDE_GPS == 1
+    // Same rule as simple_tracker: a position is only reported if its fix was obtained
+    // during this cycle. isValid() alone does not tell (the provider reports the coordinates
+    // of its last stored fix): the time that fix was stored does.
     LocationProvider* location = sensors.getLocationProvider();
-    bool gps_enabled = (location && location->isActive());
-    bool gps_live_fix = (gps_enabled && location->isValid());
-    bool gps_cached_fix = hasStoredPosition();
-    if (gps_live_fix || gps_cached_fix) {
-      int sats = (gps_live_fix && location) ? location->satellitesCount() : -1;
-      bool speed_ok = (gps_live_fix && location && gpsSpeedValid(location->getSpeed()));
-      bool course_ok = (gps_live_fix && location && gpsCourseValid(location->getCourse()));
+    bool gps_live_fix = (location && location->isActive() && location->isValid());
+    LocationProvider::LastFix last;
+    if (location) {
+      last = location->getLastFix();
+    }
+    bool fresh = !last.valid || (int32_t)(last.acquiredAt - _tracking_started_millis) >= 0;
+    long raw_lat = gps_live_fix ? location->getLatitude() : 0;
+    long raw_lon = gps_live_fix ? location->getLongitude() : 0;
+    if (gps_live_fix && fresh && !(raw_lat == 0 && raw_lon == 0)) {
+      int sats = (int)location->satellitesCount();
+      bool speed_ok = gpsSpeedValid(location->getSpeed());
+      bool course_ok = gpsCourseValid(location->getCourse());
       char speed_txt[12];
       char course_txt[12];
       if (speed_ok) {
@@ -326,14 +355,13 @@ class TrackerHybridTask {
       }
 
       char text[160];
-      snprintf(text, sizeof(text), "GPS lat=%.6f lon=%.6f alt=%.1fm sats=%d spd=%skm/h dir=%sdeg fix=%s",
-        sensors.node_lat,
-        sensors.node_lon,
-        sensors.node_altitude,
+      snprintf(text, sizeof(text), "GPS lat=%.6f lon=%.6f alt=%.1fm sats=%d spd=%skm/h dir=%sdeg fix=live",
+        (double)raw_lat / 1000000.0,
+        (double)raw_lon / 1000000.0,
+        (double)location->getAltitude() / 1000.0,
         sats,
         speed_txt,
-        course_txt,
-        gps_live_fix ? "live" : "cached");
+        course_txt);
       sendTrackerText(text);
       completeTrackingCycle();
       return;
@@ -341,7 +369,24 @@ class TrackerHybridTask {
 
     const unsigned long timeout_millis = TRACKER_DEFAULT_GPS_TIMEOUT_SECS * 1000UL;
     if (the_mesh.millisHasNowPassed(_tracking_started_millis + timeout_millis)) {
-      sendTrackerText("GPS timeout: no fix");
+      if (hasStoredPosition()) {
+        // no fix during this cycle: fall back to the last known position, flagged as such
+        // (age = seconds since that fix, when the provider knows it)
+        char age_txt[24];
+        age_txt[0] = 0;
+        if (last.valid) {
+          snprintf(age_txt, sizeof(age_txt), " age=%lus", (unsigned long)((uint32_t)(millis() - last.acquiredAt) / 1000UL));
+        }
+        char text[160];
+        snprintf(text, sizeof(text), "GPS lat=%.6f lon=%.6f alt=%.1fm fix=cached%s",
+          sensors.node_lat,
+          sensors.node_lon,
+          sensors.node_altitude,
+          age_txt);
+        sendTrackerText(text);
+      } else {
+        sendTrackerText("GPS timeout: no fix");
+      }
       completeTrackingCycle();
     }
 #else
