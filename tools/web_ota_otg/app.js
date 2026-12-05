@@ -34,7 +34,7 @@ const OTA_END_ATTEMPTS = 3;
 // Date de génération de l'outil, affichée dans l'en-tête pour savoir d'un coup
 // d'œil si la page chargée est la dernière. Tenue à jour par stamp.sh, avec la
 // meta 'ota-tool-build' et le '?v=' de index.html.
-const OTA_TOOL_BUILD = "2026-10-31 11:02";
+const OTA_TOOL_BUILD = "2026-12-05 20:25";
 // ERR_CODE_TABLE_FULL du companion : file TX pleine. Les erreurs d'envoi le
 // portent en suffixe '(code=N)' (voir sendOtaBinaryCmd et consorts) ; le motif
 // ancré évite de prendre code=30..39 pour lui.
@@ -176,8 +176,79 @@ function nowTime() {
   return d.toLocaleTimeString("fr-FR", { hour12: false });
 }
 
+// Minuterie hors du fil principal. Un onglet en arrière-plan voit ses setTimeout
+// bridés (1 s au mieux, jusqu'à 1 min après quelques minutes) : la cadence
+// d'alimentation des chunks, réglée à la dizaine de millisecondes, s'effondrait
+// dès que l'utilisateur changeait d'onglet. Les minuteries d'un Web Worker ne
+// sont pas bridées. Le worker n'est utilisé qu'après avoir répondu à un ping :
+// s'il ne peut pas être créé (file://, CSP, WebView ancienne) ou tombe en
+// erreur, sleep() retombe sur setTimeout, comme avant.
+const timerWorkerState = { worker: null, ready: false, failed: false, seq: 0, pending: new Map() };
+
+function failTimerWorker() {
+  const st = timerWorkerState;
+  st.failed = true;
+  st.ready = false;
+  try { st.worker?.terminate(); } catch {}
+  st.worker = null;
+  // Ne laisser aucun sleep() en suspens : on les relâche tout de suite, un
+  // délai écourté une fois vaut mieux qu'une OTA figée.
+  const waiting = Array.from(st.pending.values());
+  st.pending.clear();
+  for (const resolve of waiting) setTimeout(resolve, 0);
+}
+
+function startTimerWorker() {
+  const st = timerWorkerState;
+  if (st.worker || st.failed) return;
+  if (typeof Worker !== "function" || typeof Blob !== "function" || typeof URL?.createObjectURL !== "function") {
+    st.failed = true;
+    return;
+  }
+  try {
+    const src = "onmessage=function(e){var d=e.data;"
+      + "setTimeout(function(){postMessage(d.id);},d.ms);};";
+    const url = URL.createObjectURL(new Blob([src], { type: "text/javascript" }));
+    const worker = new Worker(url);
+    worker.onmessage = (e) => {
+      if (e.data === 0) {
+        st.ready = true; // réponse au ping
+        return;
+      }
+      const resolve = st.pending.get(e.data);
+      if (resolve) {
+        st.pending.delete(e.data);
+        resolve();
+      }
+    };
+    worker.onerror = () => failTimerWorker();
+    st.worker = worker;
+    worker.postMessage({ id: 0, ms: 0 });
+  } catch {
+    failTimerWorker();
+  }
+}
+
+function timerWorkerActive() {
+  return timerWorkerState.ready && !timerWorkerState.failed;
+}
+
 function sleep(ms) {
-  return new Promise((resolve) => setTimeout(resolve, ms));
+  const st = timerWorkerState;
+  if (!st.worker && !st.failed) startTimerWorker();
+  if (!timerWorkerActive()) {
+    return new Promise((resolve) => setTimeout(resolve, ms));
+  }
+  return new Promise((resolve) => {
+    st.seq += 1;
+    const id = st.seq;
+    st.pending.set(id, resolve);
+    try {
+      st.worker.postMessage({ id, ms: Math.max(0, Number(ms) || 0) });
+    } catch {
+      failTimerWorker();
+    }
+  });
 }
 
 function normalizeHex(value) {
@@ -869,6 +940,118 @@ function throwIfWrongImage(replyText) {
   if (/wrong image/i.test(String(replyText || ""))) {
     throw new Error(`Image refusée par la cible : ${String(replyText).trim()}`);
   }
+}
+
+// Réponse définitive « plus de session » : STATUS répond 'OTA idle', WRITE/END
+// répondent 'Err - OTA not started'. Inutile d'insister, la session n'existe plus
+// côté cible (reboot, expiration, abort venu d'ailleurs).
+function isOtaSessionGoneReply(text) {
+  return /\bidle\b|\bnot started\b/i.test(String(text || ""));
+}
+
+// Identité de carte annoncée par la cible : champ optionnel 'board=<id>', où
+// qu'il soit dans la réponse START. Absent sur les firmwares qui ne l'annoncent
+// pas : null, et l'appelant garde alors le comportement historique.
+function parseOtaBoardId(text) {
+  const m = /(?:^|[\s(,;])board=([A-Za-z0-9._\-+]{1,48})/.exec(String(text || ""));
+  return m ? m[1] : null;
+}
+
+// Marqueur d'identité de carte embarqué dans l'image NON compressée :
+// 'MCOTA-BOARD:<id>' en ASCII, terminé par un octet nul. null s'il est absent
+// (image antérieure au marqueur) ou mal formé.
+const OTA_BOARD_MARKER = "MCOTA-BOARD:";
+const OTA_BOARD_ID_MAX = 48;
+
+function findImageBoardMarker(bytes) {
+  if (!bytes || bytes.length <= OTA_BOARD_MARKER.length) return null;
+  const pat = [];
+  for (let i = 0; i < OTA_BOARD_MARKER.length; i += 1) pat.push(OTA_BOARD_MARKER.charCodeAt(i));
+  const first = pat[0];
+  const last = bytes.length - pat.length;
+  for (let i = bytes.indexOf(first); i >= 0 && i < last; i = bytes.indexOf(first, i + 1)) {
+    let k = 1;
+    while (k < pat.length && bytes[i + k] === pat[k]) k += 1;
+    if (k < pat.length) continue;
+    let id = "";
+    let terminated = false;
+    for (let j = i + pat.length; j < bytes.length && id.length <= OTA_BOARD_ID_MAX; j += 1) {
+      const c = bytes[j];
+      if (c === 0) {
+        terminated = true;
+        break;
+      }
+      if (c < 0x21 || c > 0x7e) break; // pas un identifiant ASCII imprimable
+      id += String.fromCharCode(c);
+    }
+    // Une occurrence invalide (chaîne de format '%s', texte d'aide…) n'arrête
+    // pas la recherche : le vrai marqueur peut suivre.
+    if (terminated && id.length > 0 && id.length <= OTA_BOARD_ID_MAX) return id;
+  }
+  return null;
+}
+
+// 'match' / 'mismatch' seulement si les DEUX identités sont connues ; sinon
+// 'unknown' : ancien firmware ou ancienne image, rien n'est bloqué.
+function compareBoardIdentity(startReply, rawImage) {
+  const target = parseOtaBoardId(startReply);
+  const image = findImageBoardMarker(rawImage);
+  let verdict = "unknown";
+  if (target && image) verdict = target === image ? "match" : "mismatch";
+  return { verdict, target, image };
+}
+
+// Image ESP32 (esp_image_header_t) : magic 0xE9, puis une application porte
+// esp_app_desc_t (magic 0xABCD5432) au début de son premier segment, soit à
+// l'offset 0x20. Un bootloader commence aussi par 0xE9 mais n'a pas ce
+// descripteur. Une image « fusionnée » (merged, celle qu'on flashe à l'offset 0
+// par USB) contient la table de partitions (entrées 0xAA 0x50) à 0x8000, avec le
+// bootloader à 0x0 (S3/C3) ou 0x1000 (ESP32 classique, précédé de 0xFF).
+//   kind : 'esp32-app' | 'esp32-merged' | 'esp32-not-app' | 'other'
+const ESP32_IMAGE_MAGIC = 0xe9;
+const ESP32_APP_DESC_MAGIC = 0xabcd5432;
+
+function classifyEsp32Image(bytes) {
+  if (!bytes || bytes.length < 0x30) return { kind: "other" };
+  const appDesc = bytes[0] === ESP32_IMAGE_MAGIC && (parseU32LE(bytes, 0x20) >>> 0) === ESP32_APP_DESC_MAGIC;
+  const segments = bytes[1];
+  if (appDesc && segments >= 1 && segments <= 16) return { kind: "esp32-app" };
+  const partTable = bytes.length > 0x8002 && bytes[0x8000] === 0xaa && bytes[0x8001] === 0x50;
+  const bootAt0 = bytes[0] === ESP32_IMAGE_MAGIC;
+  const bootAt1000 = bytes.length > 0x1000 && bytes[0] === 0xff && bytes[0x1000] === ESP32_IMAGE_MAGIC;
+  if (partTable && (bootAt0 || bootAt1000)) return { kind: "esp32-merged" };
+  if (bootAt0) return { kind: "esp32-not-app" };
+  return { kind: "other" };
+}
+
+// Durée d'émission d'un paquet LoRa (ms), formule Semtech : en-tête explicite,
+// CRC, préambule de 16 symboles comme MeshCore.
+function loraAirtimeMs(payloadLen, bwKhz, sf, cr, preambleSyms = 16) {
+  const tsym = (2 ** sf) / bwKhz;
+  const lowDataRate = tsym >= 16 ? 1 : 0;
+  const crNum = clamp(cr - 4, 1, 4);
+  const num = (8 * payloadLen) - (4 * sf) + 28 + 16;
+  const payloadSyms = 8 + (Math.max(0, Math.ceil(num / (4 * (sf - (2 * lowDataRate))))) * (crNum + 4));
+  return (preambleSyms + 4.25 + payloadSyms) * tsym;
+}
+
+// Ordre de grandeur de la durée d'un transfert binaire, volontairement
+// pessimiste (checkpoint tous les 4 Ko comme les cibles anciennes) : il sert à
+// dimensionner la durée du tempradio et à prévenir sur un preset lent, pas à
+// promettre un temps. Calé sur le relevé terrain SF5/BW250 (~48 ms par paquet,
+// ~850 ms par checkpoint).
+function estimateOtaTransferSeconds(payloadBytes, chunkSize, preset) {
+  const size = Number(payloadBytes) || 0;
+  const chunk = clamp(Number(chunkSize) || OTA_BINARY_MAX_CHUNK, 16, OTA_BINARY_MAX_CHUNK);
+  const norm = normalizeRadioPreset({ freq: preset?.freq ?? 869.525, bw: preset?.bw, sf: preset?.sf, cr: preset?.cr });
+  if (size <= 0 || !norm) return null;
+  // Plaintext = 11 octets d'en-tête + chunk, paddé AES par 16, + MAC et en-tête mesh.
+  const writePacket = (Math.ceil((chunk + 11) / 16) * 16) + 6;
+  const perChunkMs = loraAirtimeMs(writePacket, norm.bw, norm.sf, norm.cr) + 8;
+  const perCheckpointMs = 600 + loraAirtimeMs(22, norm.bw, norm.sf, norm.cr) + loraAirtimeMs(70, norm.bw, norm.sf, norm.cr);
+  const chunks = Math.ceil(size / chunk);
+  const checkpoints = Math.ceil(size / 4096) + 1;
+  return ((chunks * perChunkMs) + (checkpoints * perCheckpointMs)) / 1000;
 }
 
 function parseOtaOffsetError(text) {
@@ -1881,8 +2064,9 @@ class MeshCoreSerialClient {
 
   waitForEvent(types, predicate = null, timeoutMs = 5000) {
     const typeSet = new Set(Array.isArray(types) ? types : [types]);
-    return new Promise((resolve, reject) => {
-      const waiter = {
+    let waiter = null;
+    const promise = new Promise((resolve, reject) => {
+      waiter = {
         types: typeSet,
         predicate,
         resolve,
@@ -1894,6 +2078,13 @@ class MeshCoreSerialClient {
       };
       this.waiters.push(waiter);
     });
+    // Retire l'attente sans la rejeter : pour l'appelant qui renonce avant
+    // d'avoir pu émettre sa requête (voir sendCommand).
+    promise.cancel = () => {
+      clearTimeout(waiter.timer);
+      this.waiters = this.waiters.filter((w) => w !== waiter);
+    };
+    return promise;
   }
 
   async sendFrame(payload) {
@@ -1969,7 +2160,15 @@ class MeshCoreSerialClient {
   async sendCommand(payload, expectedTypes = [], predicate = null, timeoutMs = 5000) {
     const wantsReply = Array.isArray(expectedTypes) ? expectedTypes.length > 0 : Boolean(expectedTypes);
     const waiter = wantsReply ? this.waitForEvent(expectedTypes, predicate, timeoutMs) : null;
-    await this.sendFrame(payload);
+    try {
+      await this.sendFrame(payload);
+    } catch (e) {
+      // L'attente est armée avant l'envoi (la réponse peut précéder le retour
+      // de l'écriture) : si l'envoi échoue, elle restait en place jusqu'à son
+      // timeout, puis rejetait sans personne pour l'écouter.
+      waiter?.cancel();
+      throw e;
+    }
     if (!waiter) return null;
     return waiter;
   }
@@ -2630,7 +2829,7 @@ const otaBusyStats = { events: 0, sleepMs: 0 };
 // zéro à chaque lancement. Le reboot de nettoyage exige un abort confirmé et
 // aucun END émis : un END dont seule la réponse s'est perdue a pu valider une
 // image, qu'un reboot appliquerait.
-const otaTargetCleanup = { abortAttempted: false, abortConfirmed: false, endAttempted: false };
+const otaTargetCleanup = { abortAttempted: false, abortConfirmed: false, endAttempted: false, sessionLeftOpen: false };
 let lastSelfInfo = null;
 // Verrou d'ecran maintenu pendant l'OTA. En USB OTG sur telephone, l'extinction
 // de l'ecran endort l'onglet et gele l'alimentation des chunks en plein
@@ -2709,71 +2908,203 @@ function loadPrefs() {
 // onglet fermé, plantage) le laissait sur le preset court, à 100 % de duty
 // cycle, jusqu'à intervention manuelle. On note ce qu'il faudra remettre avant
 // chaque changement, et on le remet au prochain branchement de CE companion.
+// Enregistrement par companion (clé publique) : { preset, tuning, rxps, paths }.
+//   preset / tuning : valeurs D'ORIGINE à remettre ; rxps : true = à réactiver ;
+//   paths : { <clé 64 hex de la cible>: { prevLen, prevPath } }, chemin d'origine
+//           du contact, forcé à 0 saut (et purgé par l'amorçage) pendant l'OTA.
+// Deux règles : une valeur d'origine déjà notée n'est jamais écrasée (relancer
+// une OTA après une restauration ratée, sans reconnexion, y aurait rangé le
+// preset temporaire), et un champ n'est retiré qu'une fois sa restauration
+// CONFIRMÉE par le companion.
+// L'ancien format (v1) n'avait qu'un emplacement, écrasé dès qu'on branchait un
+// autre companion : il reste lu, puis migré à la première écriture.
 const PENDING_RESTORE_KEY = "meshcore-web-ota.pending-restore.v1";
+const PENDING_RESTORE_MAP_KEY = "meshcore-web-ota.pending-restore.v2";
 
-function loadPendingRestore() {
+function currentCompanionKey() {
+  return String(lastSelfInfo?.public_key || "");
+}
+
+function readStoredObject(key) {
   try {
-    const rec = JSON.parse(localStorage.getItem(PENDING_RESTORE_KEY) || "null");
-    return rec && typeof rec === "object" ? rec : null;
+    const value = JSON.parse(localStorage.getItem(key) || "null");
+    return value && typeof value === "object" ? value : null;
   } catch {
     return null;
   }
 }
 
-function savePendingRestore(rec) {
+function pendingRestoreIsEmpty(rec) {
+  if (!rec || typeof rec !== "object") return true;
+  const hasPaths = rec.paths && typeof rec.paths === "object" && Object.keys(rec.paths).length > 0;
+  return !rec.preset && !rec.tuning && !rec.rxps && !hasPaths;
+}
+
+function loadPendingRestore(companionKey = currentCompanionKey()) {
+  if (!companionKey) return null;
+  const map = readStoredObject(PENDING_RESTORE_MAP_KEY);
+  const rec = map ? map[companionKey] : null;
+  if (rec && typeof rec === "object") return rec;
+  const legacy = readStoredObject(PENDING_RESTORE_KEY);
+  return legacy && legacy.companionKey === companionKey ? legacy : null;
+}
+
+function savePendingRestore(rec, companionKey = currentCompanionKey()) {
+  if (!companionKey) return;
   try {
-    if (rec) localStorage.setItem(PENDING_RESTORE_KEY, JSON.stringify(rec));
-    else localStorage.removeItem(PENDING_RESTORE_KEY);
+    const map = readStoredObject(PENDING_RESTORE_MAP_KEY) || {};
+    if (pendingRestoreIsEmpty(rec)) delete map[companionKey];
+    else map[companionKey] = { ...rec, companionKey };
+    if (Object.keys(map).length > 0) localStorage.setItem(PENDING_RESTORE_MAP_KEY, JSON.stringify(map));
+    else localStorage.removeItem(PENDING_RESTORE_MAP_KEY);
+    // L'emplacement v1 de ce companion vient d'être repris dans la table.
+    const legacy = readStoredObject(PENDING_RESTORE_KEY);
+    if (legacy && legacy.companionKey === companionKey) localStorage.removeItem(PENDING_RESTORE_KEY);
   } catch {
     // Stockage indisponible : on perd seulement la reprise après interruption.
   }
 }
 
-function notePendingRestore(patch) {
-  const companionKey = String(lastSelfInfo?.public_key || "");
-  if (!companionKey) return;
-  const rec = loadPendingRestore();
-  const base = rec && rec.companionKey === companionKey ? rec : { companionKey };
-  savePendingRestore({ ...base, ...patch, savedAt: Date.now() });
+function notePendingRestore(patch, companionKey = currentCompanionKey()) {
+  if (!companionKey || !patch) return;
+  const base = loadPendingRestore(companionKey) || {};
+  const next = { ...base };
+  for (const field of ["preset", "tuning", "rxps"]) {
+    if (patch[field] && !base[field]) next[field] = patch[field];
+  }
+  if (patch.paths) {
+    next.paths = { ...(base.paths || {}) };
+    for (const [targetKey, value] of Object.entries(patch.paths)) {
+      if (!next.paths[targetKey]) next.paths[targetKey] = value;
+    }
+  }
+  next.savedAt = Date.now();
+  savePendingRestore(next, companionKey);
+}
+
+// Retire de l'enregistrement ce qui est confirmé ({ preset, tuning, rxps:
+// booléens, paths: [clés cibles] }). Vrai s'il ne reste rien à restaurer.
+function settlePendingRestore(confirmed, companionKey = currentCompanionKey()) {
+  const rec = loadPendingRestore(companionKey);
+  if (pendingRestoreIsEmpty(rec)) {
+    if (rec) savePendingRestore(null, companionKey);
+    return true;
+  }
+  const next = { ...rec };
+  for (const field of ["preset", "tuning", "rxps"]) {
+    if (confirmed?.[field]) delete next[field];
+  }
+  if (next.paths && Array.isArray(confirmed?.paths)) {
+    next.paths = { ...next.paths };
+    for (const targetKey of confirmed.paths) delete next.paths[targetKey];
+  }
+  savePendingRestore(next, companionKey);
+  return pendingRestoreIsEmpty(next);
+}
+
+// Remet sur le companion ce que `rec` liste (airtime factor, preset radio, puis
+// RXPS : le firmware recalcule ses périodes RXPS pour le SF/BW en vigueur au
+// moment où on le réactive). Chaque champ n'est « confirmé » que sur un OK du
+// companion ; un timeout ou une exception le laisse à restaurer.
+async function restoreCompanionSettings(rec) {
+  const confirmed = {};
+  const failed = [];
+  if (rec?.tuning) {
+    try {
+      const r = await client.setTuningParams(rec.tuning.rx_delay_base, rec.tuning.airtime_factor);
+      if (!r.ok) throw new Error(r.error || "set tuning error");
+      confirmed.tuning = true;
+      appendLog(`Airtime factor companion restauré (${rec.tuning.airtime_factor}).`);
+    } catch (e) {
+      failed.push("tuning");
+      appendLog(`Warning: restauration airtime factor échouée (${e.message}) — vérifie les réglages du companion.`);
+    }
+  }
+  if (rec?.preset) {
+    try {
+      await restoreLocalRadioPresetAfterOta(rec.preset);
+      confirmed.preset = true;
+    } catch (e) {
+      failed.push("preset");
+      appendLog(`Warning: restauration preset client échouée: ${e.message}`);
+    }
+  }
+  if (rec?.rxps) {
+    try {
+      const r = await client.setCustomVar("rxps", "1");
+      if (!r.ok) throw new Error(r.error || "set rxps error");
+      confirmed.rxps = true;
+      appendLog("RXPS companion réactivé.");
+    } catch (e) {
+      failed.push("rxps");
+      appendLog(`Warning: réactivation du RXPS companion échouée (${e.message}) — réactive-le dans l'appli (variable rxps = 1).`);
+    }
+  }
+  return { confirmed, failed };
+}
+
+// Chemins de contact laissés forcés (0 saut) ou purgés par une OTA interrompue.
+// On ne remet l'ancien que si le contact est encore dans l'état où l'OTA l'a
+// laissé : un chemin réappris depuis est plus à jour que celui qu'on a noté.
+// Renvoie les clés cibles réglées (restaurées ou devenues sans objet).
+async function restorePendingContactPaths(rec) {
+  const settled = [];
+  for (const [targetKey, noted] of Object.entries(rec?.paths || {})) {
+    const prevLen = Number(noted?.prevLen);
+    const prevPathHex = normalizeHex(noted?.prevPath || "");
+    if (!isValidPathLen(prevLen)) {
+      settled.push(targetKey);
+      continue;
+    }
+    if (!client?.connected) break;
+    try {
+      const contact = await fetchContactRecord(targetKey, true);
+      if (!contact) {
+        appendLog(`Chemin d'origine vers ${targetKeyPreview(targetKey)} : contact absent du companion, rien à restaurer.`);
+        settled.push(targetKey);
+        continue;
+      }
+      const curLen = Number(contact.out_path_len);
+      if (curLen === prevLen && normalizeHex(contact.out_path || "") === prevPathHex) {
+        settled.push(targetKey);
+        continue;
+      }
+      if (curLen !== OUT_PATH_UNKNOWN && !contactIsDirectPath(contact)) {
+        appendLog(
+          `Chemin vers ${targetKeyPreview(targetKey)} réappris depuis l'OTA interrompue `
+          + `(${describeContactPath(contact)}) : conservé.`
+        );
+        settled.push(targetKey);
+        continue;
+      }
+      const res = await client.setContactOutPath(contact, prevLen, hexToBytes(prevPathHex));
+      if (res.ok) {
+        appendLog(`Chemin d'origine restauré vers ${targetKeyPreview(targetKey)} après une OTA interrompue.`);
+        settled.push(targetKey);
+      } else {
+        appendLog(`Warning: restauration du chemin d'origine vers ${targetKeyPreview(targetKey)} échouée (${res.error}).`);
+      }
+    } catch (e) {
+      appendLog(`Warning: restauration du chemin d'origine vers ${targetKeyPreview(targetKey)} échouée (${e.message}).`);
+    }
+  }
+  return settled;
 }
 
 async function recoverPendingCompanionRestore(selfInfo) {
-  const rec = loadPendingRestore();
-  if (!rec || !selfInfo?.public_key || rec.companionKey !== selfInfo.public_key) return;
+  const companionKey = String(selfInfo?.public_key || "");
+  const rec = companionKey ? loadPendingRestore(companionKey) : null;
+  if (pendingRestoreIsEmpty(rec)) return true;
   appendLog("Une OTA précédente s'est interrompue avant de restaurer ce companion : restauration…");
-  let ok = true;
-  if (rec.preset) {
-    const r = await client.setLocalRadioParams(rec.preset.freq, rec.preset.bw, rec.preset.sf, rec.preset.cr, 0);
-    if (r.ok) {
-      applySelfRadioPresetToCache(rec.preset);
-      appendLog(`Preset radio companion restauré: ${formatRadioPresetText(rec.preset)}.`);
-    } else {
-      ok = false;
-      appendLog(`Warning: restauration du preset radio échouée (${r.error}).`);
-    }
-  }
-  if (rec.tuning) {
-    const r = await client.setTuningParams(rec.tuning.rx_delay_base, rec.tuning.airtime_factor);
-    if (r.ok) {
-      appendLog(`Airtime factor companion restauré (${rec.tuning.airtime_factor}).`);
-    } else {
-      ok = false;
-      appendLog(`Warning: restauration de l'airtime factor échouée (${r.error}).`);
-    }
-  }
-  if (rec.rxps) {
-    const r = await client.setCustomVar("rxps", "1");
-    if (r.ok) {
-      appendLog("RXPS companion réactivé.");
-    } else {
-      ok = false;
-      appendLog(`Warning: réactivation du RXPS échouée (${r.error}).`);
-    }
-  }
-  if (ok) {
-    savePendingRestore(null);
+  const { confirmed } = await restoreCompanionSettings(rec);
+  confirmed.paths = await restorePendingContactPaths(rec);
+  const allDone = settlePendingRestore(confirmed, companionKey);
+  if (allDone) {
     showToast("Réglages du companion restaurés après une OTA interrompue", "ok");
+  } else {
+    appendLog("Restauration incomplète : elle sera retentée à la prochaine connexion de ce companion (ou au prochain lancement d'OTA).");
   }
+  return allDone;
 }
 
 function attachPrefsPersistence() {
@@ -3619,7 +3950,13 @@ async function sendRemoteReboot(targetHex) {
 
     appendLog(`Envoi de la commande reboot à ${targetHex}...`);
     await reassertDirectPath("reboot");
-    await client.sendRepeaterCmdNoReply(targetHex, "reboot");
+    const sendErr = await retryWhileCompanionBusy(
+      () => client.sendRepeaterCmdNoReply(targetHex, "reboot"),
+      (e) => e
+    );
+    if (sendErr) {
+      throw new Error(`commande reboot non émise par le companion (${sendErr})`);
+    }
     appendLog(`Reboot envoyé avec succès à ${targetHex}`);
     return { error: false };
   } catch (e) {
@@ -3632,6 +3969,86 @@ async function sendRemoteReboot(targetHex) {
     } catch (pathErr) {
       appendLog(`Warning: restauration du chemin apres reboot echouee (${pathErr.message}).`);
     }
+  }
+}
+
+// Contrôles de l'image qui dépendent de la réponse START, communs aux deux
+// transports. Tout repose sur des champs OPTIONNELS : une cible qui ne les
+// annonce pas (firmware déjà déployé) passe comme avant.
+async function checkImageAgainstStartReply(startReply, firmwareVariants) {
+  const rawImage = firmwareVariants?.raw?.bytes || null;
+
+  // 'gz=0' n'est annoncé que par les ESP32 sans décompresseur : la cible est
+  // donc un ESP32, qui ne démarre qu'une image d'application (magic 0xE9).
+  if (/\bgz=0\b/.test(String(startReply || "")) && rawImage && rawImage[0] !== ESP32_IMAGE_MAGIC) {
+    throw new Error(
+      "Image refusée : la cible est un ESP32 (gz=0) mais le fichier n'est pas une image "
+      + `d'application ESP32 (premier octet 0x${rawImage[0].toString(16).padStart(2, "0")}, 0xE9 attendu).`
+    );
+  }
+
+  // Identité de carte : 'board=<id>' côté cible, marqueur 'MCOTA-BOARD:<id>'
+  // dans l'image. On ne bloque que si les deux sont connus et diffèrent.
+  const id = compareBoardIdentity(startReply, rawImage);
+  if (id.verdict === "match") {
+    appendLog(`Carte : cible « ${id.target} », image « ${id.image} » — identiques.`);
+    return id;
+  }
+  if (id.verdict === "unknown") {
+    appendLog(
+      "Carte : identité non vérifiable ("
+      + `cible ${id.target ? `« ${id.target} »` : "non annoncée (firmware sans 'board=')"}, `
+      + `image ${id.image ? `« ${id.image} »` : (rawImage ? "sans marqueur MCOTA-BOARD" : "forme brute indisponible")}`
+      + ") — vérifie toi-même que le firmware correspond à la carte."
+    );
+    return id;
+  }
+  appendLog(`ATTENTION : image construite pour la carte « ${id.image} », la cible annonce « ${id.target} ».`);
+  const override = await showConfirm(
+    `Cette image est construite pour la carte « ${id.image} », mais la cible annonce « ${id.target} ». `
+    + "Une image d'une autre carte peut rendre le nœud injoignable (récupération par USB uniquement). "
+    + "Envoyer quand même ?"
+  );
+  if (!override) {
+    throw new Error(
+      `Image refusée : carte de l'image « ${id.image} » différente de celle de la cible « ${id.target} ». `
+      + "Choisis le firmware de la bonne carte."
+    );
+  }
+  appendLog("Dérogation : envoi confirmé par l'utilisateur malgré la différence de carte.");
+  return { ...id, overridden: true };
+}
+
+// Erreur « cible muette » : rien ne dit que la session est invalide, seulement
+// que les réponses n'arrivent plus. On la laisse ouverte côté cible pour qu'une
+// relance reprenne à l'offset atteint au lieu de tout renvoyer.
+function otaSilentTargetError(message) {
+  const err = new Error(message);
+  err.otaKeepSession = true;
+  return err;
+}
+
+function noteOtaSessionLeftOpen() {
+  otaTargetCleanup.sessionLeftOpen = true;
+  appendLog(
+    "Cible muette (timeouts, aucune réponse invalide) : session OTA laissée ouverte, sans ABORT. "
+    + "Relance l'OTA avec le même fichier pour reprendre à l'offset atteint ; "
+    + "la cible referme d'elle-même une session restée sans suite (environ 5 min)."
+  );
+}
+
+// Le preset temporaire expire tout seul : si le transfert restant ne tient pas
+// dans le temps qui reste, autant le savoir avant qu'il ne s'interrompe.
+function warnIfTempRadioTooShort(params, remainingBytes, chunkSize) {
+  if (!params?.tempRadioEndsAtMs || !params.tempRadioPreset) return;
+  const estSec = estimateOtaTransferSeconds(remainingBytes, chunkSize, params.tempRadioPreset);
+  const leftSec = (params.tempRadioEndsAtMs - performance.now()) / 1000;
+  if (estSec && estSec > leftSec) {
+    appendLog(
+      `ATTENTION : transfert estimé à ~${formatDuration(estSec)} pour ${formatByteCount(remainingBytes)}, `
+      + `mais le preset temporaire de la cible expire dans ~${formatDuration(Math.max(0, leftSec))}. `
+      + "S'il expire en route, relance l'OTA avec une durée plus longue : la session reprendra."
+    );
   }
 }
 
@@ -3814,6 +4231,8 @@ async function runBinaryOta(params) {
           }
           const isLocalBusy = isCompanionTableFull(res.error);
           if (isLocalBusy && performance.now() < busyDeadlineMs) {
+            // File pleine : le chunk n'est pas parti, ce n'est pas une tentative.
+            chunkWriteAttempts -= 1;
             busyWaits += 1;
             const busySleep = otaBusyRetryDelay(noAckGapMs, busyWaits);
             otaBusyStats.events += 1;
@@ -4004,6 +4423,12 @@ async function runBinaryOta(params) {
       }
     }
 
+    // En reprise, la réponse est "already running" et n'annonce rien : l'image
+    // a déjà été contrôlée au lancement qui a ouvert la session.
+    if (!resuming) {
+      await checkImageAgainstStartReply(startReply, firmwareVariants);
+    }
+
     if (startRes.routeFlood !== undefined) {
       appendLog(
         `Route vers la cible: ${startRes.routeFlood
@@ -4018,6 +4443,8 @@ async function runBinaryOta(params) {
         applyFirmwareVariant(chosen, targetSupportsGzip(startReply) ? "cible avec décompression" : "cible gz=0, bin brut");
       }
     }
+
+    warnIfTempRadioTooShort(params, fwSize - offset, chunkSize);
 
     // En reprise, le BEGIN a déjà été accepté par la session en cours : le
     // renvoyer répondrait "already running" et ferait échouer l'OTA (y compris
@@ -4137,6 +4564,7 @@ async function runBinaryOta(params) {
       const busyDeadlineMs = writeStartMs + Math.max(8000, (Number(checkpointTimeoutMs) || 1500) * 4);
       let busyWaits = 0;
       let attempt = 0;
+      let writeStatusSilent = false;
 
       while (!otaCancelRequested) {
         chunkWriteAttempts += 1;
@@ -4162,6 +4590,10 @@ async function runBinaryOta(params) {
 
         const isLocalBusy = isCompanionTableFull(writeRes.error);
         if (isLocalBusy && performance.now() < busyDeadlineMs) {
+          // Refus local « file pleine » : rien n'est parti sur l'air, donc pas
+          // une tentative d'écriture (sinon les taux de rejet de fin d'OTA sont
+          // dilués par le contrôle de flux).
+          chunkWriteAttempts -= 1;
           busyWaits += 1;
           const busySleep = otaBusyRetryDelay(noAckGapMs, busyWaits);
           otaBusyStats.events += 1;
@@ -4176,6 +4608,7 @@ async function runBinaryOta(params) {
         attempt += 1;
         const st = await getOtaStatusBinary(targetFullKeyHex, 1, quickStatusTimeout, statusOpts());
         throwIfWrongImage(st.reply);
+        writeStatusSilent = Boolean(st.error);
         if (st.status && st.status.total === fwSize && st.status.done <= fwSize) {
           const srvOffset = st.status.done;
           if (srvOffset !== offset) {
@@ -4196,6 +4629,12 @@ async function runBinaryOta(params) {
           // Le RTT du STATUS (~850 ms) a en plus laissé la file se drainer.
         }
 
+        if (!st.error && isOtaSessionGoneReply(st.reply)) {
+          // Réponse définitive : inutile de réessayer une écriture sans session.
+          failure = `${failure}; la cible n'a plus de session OTA (${String(st.reply).trim()})`;
+          break;
+        }
+
         if (attempt < writeMaxRetries) {
           appendLog(`Retry write (binary) at offset ${offset} (${attempt}/${writeMaxRetries}): ${failure}`);
           await sleep(st.error ? OTA_STATUS_QUIET_MS : 120 * attempt);
@@ -4214,7 +4653,8 @@ async function runBinaryOta(params) {
           shouldCleanupTargetOta = false;
           throw new Error("OTA annulée.");
         }
-        throw new Error(`OTA write failed (binary) at offset ${offset}: ${failure}`);
+        const writeFailure = `OTA write failed (binary) at offset ${offset}: ${failure}`;
+        throw writeStatusSilent ? otaSilentTargetError(writeFailure) : new Error(writeFailure);
       }
 
       if (offset === writeOffset) {
@@ -4258,8 +4698,14 @@ async function runBinaryOta(params) {
         // Les cibles 'mb=1' écrivent le bloc complet en flash en répondant à ce
         // STATUS (plus en plein flux) : leur réponse peut prendre ce temps-là.
         const checkpointTimeout = Math.max(bitmapCapable ? 3000 : 1500, checkpointTimeoutMs, statusTimeout);
+        // Vrai dès qu'une réponse REÇUE est inexploitable. Tant que la cible est
+        // seulement muette, l'échec final ne referme pas la session.
+        let checkpointBadReply = false;
 
         for (let attempt = 1; attempt <= checkpointMaxRetries; attempt += 1) {
+          // Annulation pendant les essais de checkpoint (jusqu'à 10, plusieurs
+          // secondes chacun) : le catch envoie l'ABORT, la session étant ouverte.
+          if (otaCancelRequested) throw new Error("OTA annulée.");
           const st = await getOtaStatusBinary(targetFullKeyHex, 1, checkpointTimeout, statusOpts());
           throwIfWrongImage(st.reply);
           if (st.status && st.status.total === fwSize && st.status.done <= fwSize) {
@@ -4298,6 +4744,13 @@ async function runBinaryOta(params) {
               if (!(st2.status && st2.status.total === fwSize && st2.status.done <= fwSize)) {
                 statusLost = true;
                 failure = st2.error || (st2.reply ? `status=${st2.reply}` : "status perdu après réparation");
+                if (!st2.error) checkpointBadReply = true;
+                if (!st2.error && isOtaSessionGoneReply(st2.reply)) {
+                  throw new Error(
+                    `OTA checkpoint failed (binary) at offset ${offset}: la cible n'a plus de session OTA `
+                    + `(${String(st2.reply).trim()}) — relance l'OTA depuis le début.`
+                  );
+                }
                 break;
               }
               const newMissing = clampMissing(st2.status.missing, offset);
@@ -4377,6 +4830,15 @@ async function runBinaryOta(params) {
           }
 
           failure = st.error || (st.reply ? `status=${st.reply}` : "invalid status response");
+          if (!st.error) checkpointBadReply = true;
+          // 'OTA idle' / 'not started' : la session n'existe plus côté cible
+          // (reboot, expiration). Dix essais n'y changeraient rien.
+          if (!st.error && isOtaSessionGoneReply(st.reply)) {
+            throw new Error(
+              `OTA checkpoint failed (binary) at offset ${offset}: la cible n'a plus de session OTA `
+              + `(${String(st.reply).trim()}) — relance l'OTA depuis le début.`
+            );
+          }
           if (attempt < checkpointMaxRetries) {
             appendLog(`Retry checkpoint status (binary) at offset ${offset} (${attempt}/${checkpointMaxRetries}): ${failure}`);
             updateLiveMetrics("binary_req", offset, fwSize, tStart, chunkWriteAttempts, chunkWriteFailures, chunkServerRejects);
@@ -4385,7 +4847,8 @@ async function runBinaryOta(params) {
         }
 
         if (!checkpointOk) {
-          throw new Error(`OTA checkpoint failed (binary) at offset ${offset}: ${failure}`);
+          const checkpointFailure = `OTA checkpoint failed (binary) at offset ${offset}: ${failure}`;
+          throw checkpointBadReply ? new Error(checkpointFailure) : otaSilentTargetError(checkpointFailure);
         }
         checkpointSumMs += performance.now() - checkpointStartMs;
         checkpointCount += 1;
@@ -4446,7 +4909,10 @@ async function runBinaryOta(params) {
       }
     }
     if (!endOk) {
-      throw new Error(`OTA end failed (binary): ${endFailure || "annulé"}`);
+      // Annulation pendant END : la boucle s'arrête sans avoir rien nettoyé,
+      // le catch envoie l'ABORT (session encore ouverte côté cible).
+      if (otaCancelRequested) throw new Error("OTA annulée.");
+      throw new Error(`OTA end failed (binary): ${endFailure}`);
     }
     shouldCleanupTargetOta = false;
 
@@ -4495,8 +4961,19 @@ async function runBinaryOta(params) {
       failureRatePct,
     };
   } catch (e) {
-    if (shouldCleanupTargetOta && !otaCancelRequested) {
-      await abortTargetOtaSession(targetHex, targetFullKeyHex, "binary failure");
+    // shouldCleanupTargetOta est remis à false par les chemins qui ont déjà
+    // nettoyé (annulation en tête de boucle) ou n'ont rien à nettoyer (END
+    // abouti). Une exception levée avec l'annulation demandée — pendant END, un
+    // checkpoint, une réparation — sautait ce nettoyage et laissait la session
+    // ouverte sur la cible.
+    if (shouldCleanupTargetOta) {
+      if (otaCancelRequested) {
+        await abortTargetOtaSession(targetHex, targetFullKeyHex, "annulation");
+      } else if (e?.otaKeepSession) {
+        noteOtaSessionLeftOpen();
+      } else {
+        await abortTargetOtaSession(targetHex, targetFullKeyHex, "binary failure");
+      }
     }
     throw e;
   }
@@ -4667,6 +5144,7 @@ async function runTextOta(params) {
     shouldCleanupTargetOta = true;
 
     if (!resuming) {
+      await checkImageAgainstStartReply(startReply, firmwareVariants);
       const chosen = chooseFirmwareVariant(startReply, firmwareVariants);
       if (chosen) {
         applyFirmwareVariant(chosen, targetSupportsGzip(startReply) ? "cible avec décompression" : "cible gz=0, bin brut");
@@ -4741,7 +5219,8 @@ async function runTextOta(params) {
             otaBusyStats.events += 1;
             otaBusyStats.sleepMs += busySleep;
             await sleep(busySleep);
-            chunkWriteAttempts += 1;
+            // Pas de chunkWriteAttempts ici : un refus « file pleine » n'est
+            // pas une tentative d'écriture.
             sendErr = await client.sendRepeaterCmdNoReply(targetHex, chunkCmd);
           }
         }
@@ -4758,7 +5237,8 @@ async function runTextOta(params) {
             continue;
           }
           const failure = st.error ? sendErr : `${sendErr}; status=${st.reply}`;
-          throw new Error(`OTA write failed at offset ${offset}: ${failure}`);
+          const writeFailure = `OTA write failed at offset ${offset}: ${failure}`;
+          throw st.error ? otaSilentTargetError(writeFailure) : new Error(writeFailure);
         }
         offset += chunkLen;
         chunkIndex += 1;
@@ -4779,7 +5259,10 @@ async function runTextOta(params) {
         let chunkSent = false;
         let failure = "checkpoint ack missing";
         const checkpointMaxRetries = 10;
+        // Voir runBinaryOta : une cible seulement muette garde sa session.
+        let checkpointBadReply = false;
         for (let attempt = 1; attempt <= checkpointMaxRetries; attempt += 1) {
+          if (otaCancelRequested) throw new Error("OTA annulée.");
           chunkWriteAttempts += 1;
           const timeoutSec = (ackEvery > 1 ? checkpointTimeoutMs / 1000.0 : writeAckTimeoutSec);
           const writeRes = await client.sendRepeaterCmdAndWaitReply(targetHex, chunkCmd, timeoutSec);
@@ -4827,6 +5310,13 @@ async function runTextOta(params) {
           }
 
           failure = writeRes.error || reply || failure;
+          if (!writeRes.error) checkpointBadReply = true;
+          if (!writeRes.error && !offErr && isOtaSessionGoneReply(reply)) {
+            throw new Error(
+              `OTA write failed at offset ${offset}: la cible n'a plus de session OTA `
+              + `(${reply.trim()}) — relance l'OTA depuis le début.`
+            );
+          }
           if (attempt < checkpointMaxRetries) {
             appendLog(`Retry checkpoint at offset ${offset} (${attempt}/${checkpointMaxRetries})`);
             updateLiveMetrics("text_cmd", offset, fwSize, tStart, chunkWriteAttempts, chunkWriteFailures, chunkServerRejects);
@@ -4855,10 +5345,12 @@ async function runTextOta(params) {
           }
           if (!st.error && st.reply) {
             failure = `${failure}; status=${st.reply}`;
+            checkpointBadReply = true;
           }
         }
         if (!chunkSent) {
-          throw new Error(`OTA write failed at offset ${offset}: ${failure}`);
+          const checkpointFailure = `OTA write failed at offset ${offset}: ${failure}`;
+          throw checkpointBadReply ? new Error(checkpointFailure) : otaSilentTargetError(checkpointFailure);
         }
         if (ackSettleGapMs > 0) await sleep(ackSettleGapMs);
       }
@@ -4906,7 +5398,8 @@ async function runTextOta(params) {
       }
     }
     if (!endOk) {
-      throw new Error(`OTA end failed: ${endFailure || "annulé"}`);
+      if (otaCancelRequested) throw new Error("OTA annulée.");
+      throw new Error(`OTA end failed: ${endFailure}`);
     }
     shouldCleanupTargetOta = false;
 
@@ -4941,8 +5434,15 @@ async function runTextOta(params) {
       failureRatePct,
     };
   } catch (e) {
-    if (shouldCleanupTargetOta && !otaCancelRequested) {
-      await abortTargetOtaSession(targetHex, "", "text failure");
+    // Voir runBinaryOta : annulation hors tête de boucle, et cible muette.
+    if (shouldCleanupTargetOta) {
+      if (otaCancelRequested) {
+        await abortTargetOtaSession(targetHex, "", "annulation");
+      } else if (e?.otaKeepSession) {
+        noteOtaSessionLeftOpen();
+      } else {
+        await abortTargetOtaSession(targetHex, "", "text failure");
+      }
     }
     throw e;
   }
@@ -5120,17 +5620,21 @@ let originalPathSnapshot = null; // { fullKey, prevLen, prevPath }
 // Remet le chemin photographié quand aucun forçage ne l'a pris en charge :
 // forçage désactivé (l'amorçage a quand même purgé le chemin), ou échec avant
 // l'étape de forçage.
+// Renvoie true si le chemin est dans son état final (restauré, ou rien à
+// faire), false si la restauration reste à faire (lien perdu, refus).
 async function restoreUnusedPathSnapshot() {
   const snap = originalPathSnapshot;
   originalPathSnapshot = null;
-  if (!snap || !client?.connected) return;
+  if (!snap) return true;
+  if (!client?.connected) return false;
   const contact = await fetchContactRecord(snap.fullKey, true);
-  if (!contact || Number(contact.out_path_len) === snap.prevLen) return;
+  if (!contact || Number(contact.out_path_len) === snap.prevLen) return true;
   const res = await client.setContactOutPath(contact, snap.prevLen, snap.prevPath);
   appendLog(res.ok
     ? `Chemin d'origine restauré vers ${targetKeyPreview(snap.fullKey)}.`
     : `Warning: restauration du chemin d'origine echouee (${res.error}).`);
   updateTargetPathLine();
+  return Boolean(res.ok);
 }
 
 async function snapshotOriginalTargetPath(fullKeyHex) {
@@ -5368,19 +5872,21 @@ async function primeReturnPath(targetHex, fullKeyHex, reason) {
   return { ok: true, via: "binaire", reply: res.reply, hops };
 }
 
+// Même convention que restoreUnusedPathSnapshot : true = état final atteint
+// (restauré, rien à restaurer, ou conservé à la demande), false = reste à faire.
 async function restoreTargetContactPath() {
   const state = forcedDirectPath;
   forcedDirectPath = null;
   if (!state?.applied || state.prevLen === state.directLen) {
     updateTargetPathLine();
-    return;
+    return true;
   }
   if (!ui.restorePathAfter?.checked) {
     appendLog("Chemin direct conserve pour la cible (restauration desactivee).");
     updateTargetPathLine();
-    return;
+    return true;
   }
-  if (!client?.connected) return;
+  if (!client?.connected) return false;
   const res = await client.setContactOutPath(state.contact, state.prevLen, state.prevPath);
   if (res.ok) {
     appendLog(
@@ -5391,6 +5897,7 @@ async function restoreTargetContactPath() {
     appendLog(`Warning: restauration du chemin d'origine echouee (${res.error}).`);
   }
   updateTargetPathLine();
+  return Boolean(res.ok);
 }
 
 // BaseChatMesh::sendLogin() emet en DIRECT des qu'un out_path est memorise pour
@@ -5632,12 +6139,18 @@ async function probeTargetReachable(targetHex, probeKey, windowMs) {
   let attempts = 0;
 
   while (performance.now() < tEnd) {
+    // Annulation demandée pendant la sonde : inutile d'épuiser la fenêtre
+    // (jusqu'à 14 s par tentative, trois tentatives).
+    if (otaCancelRequested) {
+      return { ok: false, cancelled: true, error: "annulation demandée", elapsedSec: elapsed() };
+    }
     if (probeKey && performance.now() + PROBE_BINARY_MIN_MS <= tEnd) {
       attempts += 1;
       const b = await getOtaStatusBinary(probeKey, 1, PROBE_BINARY_MIN_MS);
       if (!b.error) return { ok: true, via: "binaire", reply: b.reply, elapsedSec: elapsed() };
       lastErr = b.error;
     }
+    if (otaCancelRequested) continue;
     if (performance.now() + PROBE_TEXT_MIN_MS > tEnd) break;
     attempts += 1;
     const t = await client.sendRepeaterCmdAndWaitReply(targetHex, "ota status", 4);
@@ -5810,6 +6323,18 @@ function attachClientDebugHooks(c) {
   };
 }
 
+// Un client qui échoue à se connecter n'est jamais rangé dans `client` : sans
+// fermeture explicite, le lien GATT, le WebSocket du pont ou le port série
+// restaient ouverts (et le port « déjà ouvert » à la tentative suivante).
+async function connectOrDispose(c, connect) {
+  try {
+    await connect();
+  } catch (e) {
+    try { await c.disconnect(); } catch {}
+    throw e;
+  }
+}
+
 async function connectClientViaBle() {
   if (!("bluetooth" in navigator)) {
     throw new Error("Web Bluetooth non supporté par ce navigateur");
@@ -5820,7 +6345,7 @@ async function connectClientViaBle() {
   });
   const c = new MeshCoreSerialClient(appendLog);
   attachClientDebugHooks(c);
-  await c.connectBle(device);
+  await connectOrDispose(c, () => c.connectBle(device));
   client = c;
   appendLog(`BLE connecté (${device.name || "MeshCore"}).`);
 }
@@ -5855,7 +6380,7 @@ async function connectClientViaTcp() {
   appendLog(`Tentative de connexion TCP via pont local (${host}:${port})...`);
   const c = new MeshCoreSerialClient(appendLog);
   attachClientDebugHooks(c);
-  await c.connectTcp(host, port);
+  await connectOrDispose(c, () => c.connectTcp(host, port));
   client = c;
   appendLog(`Companion TCP connecté (${host}:${port}).`);
 }
@@ -5874,7 +6399,7 @@ async function connectClientWithBestUsbTransport(baudrate) {
     const port = await navigator.serial.requestPort();
     const c = new MeshCoreSerialClient(appendLog);
     attachClientDebugHooks(c);
-    await c.connectSerial(port, baudrate);
+    await connectOrDispose(c, () => c.connectSerial(port, baudrate));
     client = c;
     appendLog("USB série connecté via Web Serial.");
     return;
@@ -5889,7 +6414,7 @@ async function connectClientWithBestUsbTransport(baudrate) {
     const device = await navigator.usb.requestDevice({ filters: WEBUSB_DEVICE_FILTERS });
     const c = new MeshCoreSerialClient(appendLog);
     attachClientDebugHooks(c);
-    await c.connectWebUsb(device, baudrate);
+    await connectOrDispose(c, () => c.connectWebUsb(device, baudrate));
     client = c;
     appendLog(`USB connecté via WebUSB (${formatUsbDeviceLabel(device)}).`);
     return;
@@ -5901,7 +6426,7 @@ async function connectClientWithBestUsbTransport(baudrate) {
       const port = await navigator.serial.requestPort();
       const c = new MeshCoreSerialClient(appendLog);
       attachClientDebugHooks(c);
-      await c.connectSerial(port, baudrate);
+      await connectOrDispose(c, () => c.connectSerial(port, baudrate));
       client = c;
       appendLog("USB série connecté via Web Serial.");
       return;
@@ -5922,7 +6447,7 @@ async function connectClientWithBestUsbTransport(baudrate) {
     const device = await navigator.usb.requestDevice({ filters: WEBUSB_DEVICE_FILTERS });
     const c = new MeshCoreSerialClient(appendLog);
     attachClientDebugHooks(c);
-    await c.connectWebUsb(device, baudrate);
+    await connectOrDispose(c, () => c.connectWebUsb(device, baudrate));
     client = c;
     appendLog(`USB connecté via WebUSB (${formatUsbDeviceLabel(device)}).`);
   } catch (e) {
@@ -6249,6 +6774,7 @@ ui.startOtaBtn.addEventListener("click", async () => {
   otaTargetCleanup.abortAttempted = false;
   otaTargetCleanup.abortConfirmed = false;
   otaTargetCleanup.endAttempted = false;
+  otaTargetCleanup.sessionLeftOpen = false;
   await acquireOtaWakeLock();
   updateButtons();
   setProgress(0);
@@ -6266,6 +6792,11 @@ ui.startOtaBtn.addEventListener("click", async () => {
   // n'arrivera pas) ET dangereux (le paquet peut traîner et percuter une
   // tentative ultérieure en la refaisant basculer sur standard).
   let targetReachedOnTemp = false;
+  // Identité du companion figée au lancement : c'est la clé de l'enregistrement
+  // de restauration, qui ne doit pas dépendre de ce que devient lastSelfInfo.
+  const companionKey = currentCompanionKey();
+  // Cible dont le chemin d'origine a été noté dans cet enregistrement.
+  let pathNoteKey = "";
 
   try {
     const selectedTargetHex = getSelectedTargetHex();
@@ -6273,6 +6804,81 @@ ui.startOtaBtn.addEventListener("click", async () => {
       throw new Error("Sélectionne un répéteur cible ou renseigne une pubkey manuelle (>=12 hex).");
     }
     activeTargetHex = selectedTargetHex;
+
+    // GARDE-FOU IMAGE : un .bin qui se présente comme une image ESP32 (magic
+    // 0xE9) doit être une APPLICATION. L'image « fusionnée » (bootloader + table
+    // de partitions + app, flashée par USB à l'offset 0) et le bootloader seul
+    // commencent aussi par 0xE9 ; écrits dans la partition applicative, ils
+    // coûtent un transfert complet pour finir refusés, ou pire. Contrôle
+    // purement local, avant d'émettre quoi que ce soit.
+    if (firmwareVariants.raw && (firmwareInfo?.sourceFormat === "bin" || firmwareInfo?.sourceFormat === "bin.gz")) {
+      const esp = classifyEsp32Image(firmwareVariants.raw.bytes);
+      if (esp.kind === "esp32-merged") {
+        throw new Error(
+          "Image refusée : c'est une image ESP32 « fusionnée » (bootloader + table de partitions + "
+          + "application, celle qu'on flashe par USB à l'offset 0). L'OTA n'écrit que la partition "
+          + "applicative : choisis le firmware.bin de l'application seule."
+        );
+      }
+      if (esp.kind === "esp32-not-app") {
+        appendLog("ATTENTION : image ESP32 (magic 0xE9) sans descripteur d'application — bootloader ou image tronquée ?");
+        const go = await showConfirm(
+          "Ce fichier commence comme une image ESP32 (0xE9) mais ne contient pas de descripteur "
+          + "d'application : c'est probablement un bootloader, pas un firmware. L'envoyer quand même ?"
+        );
+        if (!go) {
+          throw new Error("Image refusée : pas une application ESP32 (descripteur d'application absent).");
+        }
+        appendLog("Dérogation : envoi confirmé par l'utilisateur malgré l'absence de descripteur d'application.");
+      } else if (esp.kind === "esp32-app") {
+        appendLog("Image ESP32 : application reconnue (magic 0xE9 + descripteur d'application).");
+      }
+    }
+
+    // GARDE-FOU PRESET LENT : sans preset temporaire, tout le transfert se fait
+    // sur le preset courant, airtime factor à 0. Sur un preset lent, c'est une
+    // émission quasi continue pendant des dizaines de minutes sur le canal du
+    // mesh — hors duty-cycle réglementaire, et le mesh local est gêné d'autant.
+    if (!ui.useTempRadio?.checked) {
+      const curPreset = extractRadioPresetFromSelfInfo(lastSelfInfo);
+      const curProfile = curPreset ? estimateOtaRadioProfile(curPreset.bw, curPreset.sf, curPreset.cr) : null;
+      const estSec = curPreset
+        ? estimateOtaTransferSeconds(firmware.length, curProfile?.chunkBinary, curPreset)
+        : null;
+      if (estSec) {
+        appendLog(`Durée estimée du transfert sur le preset courant (${formatRadioPresetText(curPreset)}) : ~${formatDuration(estSec)}.`);
+      }
+      if (estSec && curProfile && (curProfile.airFactor > 2.5 || estSec > 15 * 60)) {
+        appendLog(
+          "ATTENTION : aucun preset OTA temporaire sur un preset lent — le companion va émettre presque "
+          + `en continu pendant ~${formatDuration(estSec)} sur le canal du mesh (duty-cycle réglementaire `
+          + "dépassé, mesh local perturbé). Active le preset OTA temporaire si la cible est en portée directe."
+        );
+        const go = await showConfirm(
+          `Aucun preset OTA temporaire : le transfert se fera sur le preset courant, lent `
+          + `(${formatRadioPresetText(curPreset)}), soit ~${formatDuration(estSec)} d'émission quasi continue `
+          + "sur le canal du mesh (duty-cycle dépassé). Continuer quand même ?"
+        );
+        if (!go) {
+          throw new Error("OTA non lancée : preset lent sans preset OTA temporaire (refusé par l'utilisateur).");
+        }
+      }
+    }
+
+    appendLog(timerWorkerActive()
+      ? "Cadence : minuterie en Web Worker (non bridée si l'onglet passe en arrière-plan)."
+      : "Cadence : minuterie de la page (Web Worker indisponible) — garde l'onglet au premier plan pendant le transfert.");
+
+    // Une restauration ratée au lancement précédent (sans reconnexion depuis)
+    // attend encore : on la retente avant de modifier quoi que ce soit, sinon
+    // le preset « d'origine » relevé plus bas serait le preset temporaire.
+    if (!pendingRestoreIsEmpty(loadPendingRestore(companionKey))) {
+      try {
+        await recoverPendingCompanionRestore(lastSelfInfo);
+      } catch (e) {
+        appendLog(`Restauration en attente non aboutie: ${e.message}`);
+      }
+    }
 
     // ETAPE RECEPTION COMPANION : RXPS et LNA du FEM sont persistés sous des clés
     // que plusieurs firmwares partagent, donc un réglage laissé par une image
@@ -6289,7 +6895,7 @@ ui.startOtaBtn.addEventListener("click", async () => {
           + `LNA FEM ${"fem_rxgain" in vars ? (femBypass ? "en bypass" : "actif") : "n/a"}.`
         );
         if (rxpsOn && ui.suspendCompanionRxps?.checked) {
-          notePendingRestore({ rxps: true });
+          notePendingRestore({ rxps: true }, companionKey);
           const r = await client.setCustomVar("rxps", "0");
           if (r.ok) {
             restoreCompanionRxps = true;
@@ -6324,7 +6930,24 @@ ui.startOtaBtn.addEventListener("click", async () => {
           + "Rafraichis la liste des repeteurs, ou renseigne la cle 64 hex."
         );
       }
-      await snapshotOriginalTargetPath(fullKeyForPath);
+      const snap = await snapshotOriginalTargetPath(fullKeyForPath);
+      // Le forçage (0 saut) et l'amorçage (purge) réécrivent ce chemin dans la
+      // flash du companion : on note l'original pour le remettre aussi après un
+      // plantage. S'il est déjà noté (restauration précédente ratée), c'est lui
+      // l'original — ce qu'on vient de lire est le chemin forcé.
+      if (snap && ui.restorePathAfter?.checked) {
+        const noted = loadPendingRestore(companionKey)?.paths?.[snap.fullKey];
+        if (noted && isValidPathLen(Number(noted.prevLen))) {
+          snap.prevLen = Number(noted.prevLen);
+          snap.prevPath = hexToBytes(normalizeHex(noted.prevPath || ""));
+        } else {
+          notePendingRestore(
+            { paths: { [snap.fullKey]: { prevLen: snap.prevLen, prevPath: bytesToHex(snap.prevPath) } } },
+            companionKey
+          );
+        }
+        pathNoteKey = snap.fullKey;
+      }
     } else {
       const known = lookupCachedContact(selectedTargetHex);
       if (known) {
@@ -6420,7 +7043,7 @@ ui.startOtaBtn.addEventListener("click", async () => {
     try {
       const tuning = await client.getTuningParams();
       if (tuning && tuning.airtime_factor > OTA_AIRTIME_FACTOR) {
-        notePendingRestore({ tuning });
+        notePendingRestore({ tuning }, companionKey);
         const set = await client.setTuningParams(tuning.rx_delay_base, OTA_AIRTIME_FACTOR);
         if (set.ok) {
           restoreTuningParams = tuning;
@@ -6442,6 +7065,37 @@ ui.startOtaBtn.addEventListener("click", async () => {
       const tempPreset = readTempRadioPresetFromUi();
       const probeKey = await client.resolveTargetFullKeyForBinary(params.targetHex);
 
+      // GARDE-FOU DURÉE : le preset temporaire expire de lui-même côté cible. S'il
+      // est plus court que le transfert, la cible repart sur son preset permanent
+      // en plein envoi. On allonge donc la durée demandée (marge de 50 % + 2 min
+      // pour la bascule, les sondes et le END), dans la limite acceptée (240 min).
+      {
+        const tempProfile = estimateOtaRadioProfile(tempPreset.bw, tempPreset.sf, tempPreset.cr);
+        const planChunk = ui.autoTune?.checked ? tempProfile?.chunkBinary : params.chunkSizeInput;
+        const estSec = estimateOtaTransferSeconds(firmware.length, planChunk, tempPreset);
+        if (estSec) {
+          const neededMins = Math.ceil(((estSec * 1.5) + 120) / 60);
+          appendLog(
+            `Durée estimée du transfert sur le preset temporaire : ~${formatDuration(estSec)} `
+            + `(${formatByteCount(firmware.length)}).`
+          );
+          if (neededMins > tempPreset.timeoutMins) {
+            const extended = Math.min(240, neededMins);
+            appendLog(
+              `Durée du preset temporaire allongée de ${tempPreset.timeoutMins} à ${extended} min `
+              + "pour couvrir le transfert (il expirerait en plein envoi)."
+            );
+            if (neededMins > extended) {
+              appendLog(
+                `ATTENTION : même à ${extended} min (maximum), le preset temporaire risque d'expirer avant la fin `
+                + `(~${neededMins} min nécessaires). Choisis un preset OTA plus rapide.`
+              );
+            }
+            tempPreset.timeoutMins = extended;
+          }
+        }
+      }
+
       // Bascule + vérification EN BOUCLE sur le preset temporaire. On ne devine
       // plus l'instant de bascule de la cible : on la sonde jusqu'à réponse, et
       // si elle reste muette on rejoue toute la séquence tempradio. Après
@@ -6450,12 +7104,22 @@ ui.startOtaBtn.addEventListener("click", async () => {
       // et de laisser la cible bloquée sur le preset court jusqu'au timeout.
       setOtaStatus("Bascule radio de la cible…");
       const presetBefore = extractRadioPresetFromSelfInfo(lastSelfInfo);
-      if (presetBefore) notePendingRestore({ preset: presetBefore });
-      restoreClientPreset = await applyTempRadioPresetForOta(params.targetHex, tempPreset);
+      if (presetBefore) notePendingRestore({ preset: presetBefore }, companionKey);
+      // Le preset à remettre est celui de l'enregistrement s'il en porte un : il
+      // n'est jamais écrasé, alors que le companion peut être resté sur le preset
+      // temporaire d'un lancement précédent dont la restauration a échoué.
+      const applyTempPreset = async () => {
+        const previous = await applyTempRadioPresetForOta(params.targetHex, tempPreset);
+        return normalizeRadioPreset(loadPendingRestore(companionKey)?.preset) || previous;
+      };
+      restoreClientPreset = await applyTempPreset();
 
       setOtaStatus("Vérification de la cible…");
       let reached = null;
       for (let attempt = 1; attempt <= TEMP_RADIO_MAX_ATTEMPTS; attempt += 1) {
+        // Annulation pendant la bascule : sortir avant d'amorcer ou de sonder
+        // (le finally restaure les presets, aucune session n'est encore ouverte).
+        if (otaCancelRequested) throw new Error("OTA annulée.");
         // Sur le preset temporaire, aucun relais n'ecoute : un flood y est
         // forcement direct. C'est donc le moment ideal pour aligner le chemin
         // de retour du repeteur. Une reponse vaut sonde, on ne la refait pas.
@@ -6480,6 +7144,7 @@ ui.startOtaBtn.addEventListener("click", async () => {
           targetReachedOnTemp = true;
           break;
         }
+        if (otaCancelRequested || probe.cancelled) throw new Error("OTA annulée.");
         if (attempt < TEMP_RADIO_MAX_ATTEMPTS) {
           appendLog(
             `Cible muette sur le preset temporaire (tentative ${attempt}/${TEMP_RADIO_MAX_ATTEMPTS}, ${probe.error}) : `
@@ -6489,7 +7154,7 @@ ui.startOtaBtn.addEventListener("click", async () => {
           // Repli du local sur l'ancien preset pour que le renvoi parte là où la
           // cible écoute encore si elle n'a pas (ou pas encore) basculé.
           await restoreLocalRadioPresetAfterOta(restoreClientPreset);
-          restoreClientPreset = await applyTempRadioPresetForOta(params.targetHex, tempPreset);
+          restoreClientPreset = await applyTempPreset();
           setOtaStatus("Vérification de la cible…");
         }
       }
@@ -6516,6 +7181,11 @@ ui.startOtaBtn.addEventListener("click", async () => {
       } else {
         params.radioProfile = estimateOtaRadioProfile(tempPreset.bw, tempPreset.sf, tempPreset.cr);
       }
+
+      // Échéance (approximative : comptée depuis la dernière bascule) du preset
+      // temporaire, pour prévenir si la forme finalement retenue n'y tient pas.
+      params.tempRadioPreset = tempPreset;
+      params.tempRadioEndsAtMs = performance.now() + (tempPreset.timeoutMins * 60000);
 
       updatePlanLine(true);
     }
@@ -6557,7 +7227,7 @@ ui.startOtaBtn.addEventListener("click", async () => {
         appendLog(`Warning: reboot de nettoyage échoué (${rebootErr.message}).`);
       }
     }
-    if (!otaCompleted && otaTargetCleanup.abortAttempted && !targetRebootedAfterAbort) {
+    if (!otaCompleted && (otaTargetCleanup.abortAttempted || otaTargetCleanup.sessionLeftOpen) && !targetRebootedAfterAbort) {
       appendLog(
         "Attention : la cible garde une avance d'horodatage pour ce companion. Ne le redémarre pas "
         + "et ne le reconnecte pas avant quelques minutes (environ une seconde par chunk envoyé), "
@@ -6582,58 +7252,39 @@ ui.startOtaBtn.addEventListener("click", async () => {
         );
       }
     }
-    let companionRestoreFailed = false;
-    if (restoreTuningParams) {
-      try {
-        const r = await client.setTuningParams(restoreTuningParams.rx_delay_base, restoreTuningParams.airtime_factor);
-        if (r.ok) {
-          appendLog(`Airtime factor companion restauré (${restoreTuningParams.airtime_factor}).`);
-        } else {
-          companionRestoreFailed = true;
-          appendLog(`Warning: restauration airtime factor échouée (${r.error}) — vérifie les réglages du companion.`);
-        }
-      } catch (tuningErr) {
-        companionRestoreFailed = true;
-        appendLog(`Warning: restauration airtime factor échouée (${tuningErr.message}) — vérifie les réglages du companion.`);
-      }
+    if (otaTargetCleanup.sessionLeftOpen) {
+      appendLog(
+        "Rappel : la session OTA est restée ouverte sur la cible. Relance l'OTA avec le même fichier "
+        + "pour reprendre ; sinon la cible la referme d'elle-même."
+      );
     }
-    if (restoreClientPreset) {
-      try {
-        await restoreLocalRadioPresetAfterOta(restoreClientPreset);
-        if (ui.autoTune?.checked) {
-          applyAutoOtaSettings("restore");
-        }
-      } catch (restoreErr) {
-        companionRestoreFailed = true;
-        appendLog(`Warning: restauration preset client échouée: ${restoreErr.message}`);
-      }
+    // Restauration du companion. Elle part de l'enregistrement en attente (ce
+    // qui a été noté AVANT chaque changement), complété par l'état local si le
+    // stockage est indisponible : un changement dont la commande a expiré sans
+    // réponse — le companion a pu l'appliquer quand même — est ainsi restauré
+    // lui aussi. Chaque champ n'est retiré de l'enregistrement que confirmé.
+    const stored = loadPendingRestore(companionKey) || {};
+    const companionRestore = await restoreCompanionSettings({
+      tuning: stored.tuning || restoreTuningParams || null,
+      preset: normalizeRadioPreset(stored.preset) || restoreClientPreset || null,
+      rxps: Boolean(stored.rxps) || restoreCompanionRxps,
+    });
+    if (companionRestore.confirmed.preset && ui.autoTune?.checked) {
+      applyAutoOtaSettings("restore");
     }
-    // Après le preset : le firmware recalcule les périodes RXPS pour le SF/BW en
-    // vigueur au moment où on le réactive.
-    if (restoreCompanionRxps) {
-      try {
-        const r = await client.setCustomVar("rxps", "1");
-        if (!r.ok) companionRestoreFailed = true;
-        appendLog(
-          r.ok
-            ? "RXPS companion réactivé."
-            : `Warning: réactivation du RXPS companion échouée (${r.error}) — réactive-le dans l'appli (variable rxps = 1).`
-        );
-      } catch (rxpsErr) {
-        companionRestoreFailed = true;
-        appendLog(`Warning: réactivation du RXPS companion échouée (${rxpsErr.message}) — réactive-le dans l'appli (variable rxps = 1).`);
-      }
-    }
-    if (companionRestoreFailed) {
-      appendLog("Les réglages du companion seront restaurés automatiquement à sa prochaine connexion.");
-    } else {
-      savePendingRestore(null);
-    }
+    let pathRestored = false;
     try {
-      await restoreTargetContactPath();
-      await restoreUnusedPathSnapshot();
+      const forcedOk = await restoreTargetContactPath();
+      const snapshotOk = await restoreUnusedPathSnapshot();
+      pathRestored = forcedOk && snapshotOk;
     } catch (pathErr) {
       appendLog(`Warning: restauration du chemin d'origine echouee (${pathErr.message}).`);
+    }
+    const confirmedRestore = { ...companionRestore.confirmed };
+    if (pathRestored && pathNoteKey) confirmedRestore.paths = [pathNoteKey];
+    const nothingPending = settlePendingRestore(confirmedRestore, companionKey);
+    if (companionRestore.failed.length > 0 || !nothingPending) {
+      appendLog("Les réglages du companion seront restaurés automatiquement à sa prochaine connexion.");
     }
     await releaseOtaWakeLock();
     otaRunning = false;
@@ -6744,6 +7395,10 @@ document.addEventListener("visibilitychange", () => {
     acquireOtaWakeLock();
   }
 });
+
+// Lancé dès le chargement pour que le worker ait répondu à son ping bien avant
+// le premier transfert.
+startTimerWorker();
 
 loadPrefs();
 attachPrefsPersistence();

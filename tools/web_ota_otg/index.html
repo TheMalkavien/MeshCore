@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="color-scheme" content="dark">
-  <meta name="ota-tool-build" content="2026-10-31 11:02">
+  <meta name="ota-tool-build" content="2026-12-05 20:25">
   <title>MeshCore OTA</title>
   <style>
     :root {
@@ -687,7 +687,7 @@
               <input id="tempRadioCr" type="number" min="5" max="8" step="1" value="5">
             </div>
             <div class="field">
-              <label for="tempRadioMins">Durée (min)</label>
+              <label for="tempRadioMins" title="Durée du preset temporaire côté cible. Allongée automatiquement (240 min au plus) si le transfert estimé n'y tient pas.">Durée (min)</label>
               <input id="tempRadioMins" type="number" min="1" max="240" step="1" value="20">
             </div>
           </div>
@@ -759,6 +759,6 @@
   <!-- ── Toasts ── -->
   <div id="toastContainer" class="toast-container"></div>
 
-  <script defer src="./app.js?v=20261031-1102"></script>
+  <script defer src="./app.js?v=20261205-2025"></script>
 </body>
 </html>

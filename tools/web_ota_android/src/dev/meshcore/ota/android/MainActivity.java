@@ -172,18 +172,68 @@ public final class MainActivity extends Activity {
         private static final int MAX_WS_FRAME = 1024 * 1024;
         private static final int RELAY_BUFFER_SIZE = 8 * 1024;
         private static final int DIAL_TIMEOUT_MS = 6000;
+        // Port fixe : l'origine de la page (http://127.0.0.1:<port>) doit rester
+        // la même d'un lancement à l'autre, sinon la WebView repart d'un
+        // localStorage vide — préférences perdues, et surtout l'enregistrement
+        // qui permet de restaurer le companion après une OTA interrompue. Quelques
+        // ports voisins en repli si le premier est pris ; un port éphémère en
+        // tout dernier recours (l'application reste utilisable, sans mémoire).
+        private static final int BASE_PORT = 38417;
+        private static final int PORT_FALLBACKS = 4;
 
         private final ExecutorService workers = Executors.newCachedThreadPool();
         private volatile boolean running;
         private ServerSocket serverSocket;
 
         void start() throws IOException {
-            serverSocket = new ServerSocket();
-            serverSocket.setReuseAddress(true);
-            serverSocket.bind(new InetSocketAddress(InetAddress.getByName("127.0.0.1"), 0));
+            InetAddress loopback = InetAddress.getByName("127.0.0.1");
+            IOException lastError = null;
+            for (int i = 0; i <= PORT_FALLBACKS + 1 && serverSocket == null; i++) {
+                int port = i <= PORT_FALLBACKS ? BASE_PORT + i : 0;
+                ServerSocket candidate = new ServerSocket();
+                try {
+                    candidate.setReuseAddress(true);
+                    candidate.bind(new InetSocketAddress(loopback, port));
+                    serverSocket = candidate;
+                    if (port != BASE_PORT) {
+                        Log.w(TAG, "Port " + BASE_PORT + " occupé : pont sur le port "
+                            + candidate.getLocalPort() + " (réglages mémorisés séparément)");
+                    }
+                } catch (IOException error) {
+                    lastError = error;
+                    closeQuietly(candidate);
+                }
+            }
+            if (serverSocket == null) {
+                throw lastError != null ? lastError : new IOException("aucun port local disponible");
+            }
             running = true;
             workers.execute(this::acceptLoop);
             Log.i(TAG, "Local bridge listening at " + getLocalUrl());
+        }
+
+        // En-tête Host attendu : ce pont, par son adresse de bouclage. Une page
+        // qui nous atteint par rebinding DNS présente son propre nom d'hôte.
+        private boolean isAllowedHost(String hostHeader) {
+            if (hostHeader == null) {
+                return false;
+            }
+            String host = hostHeader.trim().toLowerCase(Locale.ROOT);
+            int port = serverSocket.getLocalPort();
+            return host.equals("127.0.0.1:" + port) || host.equals("localhost:" + port);
+        }
+
+        // Origine attendue d'un WebSocket : la page servie par ce pont, donc
+        // http://<Host>. Sans ce contrôle, n'importe quelle page ouverte sur le
+        // téléphone pourrait se servir de /tcp comme tunnel vers le réseau local
+        // (les WebSockets ne sont pas soumis à la same-origin policy). Une
+        // origine absente est refusée : la WebView en envoie toujours une.
+        private boolean isAllowedOrigin(String originHeader, String hostHeader) {
+            if (originHeader == null || !isAllowedHost(hostHeader)) {
+                return false;
+            }
+            String origin = originHeader.trim().toLowerCase(Locale.ROOT);
+            return origin.equals("http://" + hostHeader.trim().toLowerCase(Locale.ROOT));
         }
 
         String getLocalUrl() {
@@ -210,7 +260,18 @@ public final class MainActivity extends Activity {
                 OutputStream output = connection.getOutputStream();
                 HttpRequest request = readHttpRequest(input);
 
+                if (!isAllowedHost(request.headers.get("host"))) {
+                    Log.w(TAG, "Refused request with Host " + request.headers.get("host"));
+                    writeHttpResponse(output, 403, "text/plain; charset=utf-8", "Forbidden host".getBytes(StandardCharsets.UTF_8));
+                    return;
+                }
                 if ("/tcp".equals(request.path) && request.isWebSocketUpgrade()) {
+                    if (!"GET".equals(request.method)
+                        || !isAllowedOrigin(request.headers.get("origin"), request.headers.get("host"))) {
+                        Log.w(TAG, "Refused /tcp from origin " + request.headers.get("origin"));
+                        writeHttpResponse(output, 403, "text/plain; charset=utf-8", "Forbidden origin".getBytes(StandardCharsets.UTF_8));
+                        return;
+                    }
                     handleTcpWebSocket(connection, input, output, request);
                     return;
                 }
@@ -334,6 +395,8 @@ public final class MainActivity extends Activity {
         private void writeHttpResponse(OutputStream output, int status, String contentType, byte[] body) throws IOException {
             String reason = status == 200 ? "OK"
                 : status == 204 ? "No Content"
+                : status == 400 ? "Bad Request"
+                : status == 403 ? "Forbidden"
                 : status == 404 ? "Not Found"
                 : status == 405 ? "Method Not Allowed"
                 : "Error";
@@ -392,9 +455,13 @@ public final class MainActivity extends Activity {
             try {
                 companion.connect(new InetSocketAddress(host.trim(), port), DIAL_TIMEOUT_MS);
                 companion.setTcpNoDelay(true);
-            } catch (IOException error) {
+            } catch (IOException | RuntimeException error) {
                 closeQuietly(companion);
-                writer.writeText("error " + error.getMessage());
+                // Message générique : le détail (refus, hôte injoignable, délai)
+                // ferait du pont un outil de balayage du réseau local. Il reste
+                // dans le journal Android.
+                Log.w(TAG, "Dial " + host + ":" + port + " failed: " + error.getMessage());
+                writer.writeText("error connexion au companion impossible (détail dans le journal Android)");
                 writer.writeClose(1000);
                 return;
             }

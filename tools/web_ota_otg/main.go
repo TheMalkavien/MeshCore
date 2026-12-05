@@ -12,6 +12,9 @@
 // Run:     meshcore-ota-bridge.exe            (serves 127.0.0.1:8080, opens browser)
 //
 //	meshcore-ota-bridge.exe --lan      (also reachable from LAN, e.g. a phone)
+//
+// The /tcp endpoint only accepts the page served by this bridge (Origin and
+// Host checks, see accessPolicy): it is not a general-purpose TCP proxy.
 package main
 
 import (
@@ -28,9 +31,11 @@ import (
 	"log"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"os/exec"
 	"runtime"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -56,13 +61,146 @@ const (
 	maxFrame     = 1 << 20 // 1 MiB — OTA frames are tiny; this is just a sanity cap.
 	dialTimeout  = 6 * time.Second
 	relayBufSize = 8 * 1024
+
+	// Generic text sent to the page when the companion cannot be reached. The
+	// detailed dial error ("connection refused", "no route to host", "i/o
+	// timeout") would turn the bridge into a port/host scanner for whoever can
+	// reach it; it only goes to the bridge's own console.
+	dialErrorText = "error connexion au companion impossible (détail dans la console du pont)"
 )
+
+// accessPolicy decides which requests the bridge serves.
+//
+// The bridge opens raw TCP connections on behalf of a web page. Without any
+// check, ANY page open in the user's browser could use ws://127.0.0.1:8080/tcp
+// as a tunnel into the LAN or into localhost services (WebSockets are not
+// subject to the same-origin policy). Two rules close that:
+//
+//   - Host header: must name this bridge by an address we expect — loopback,
+//     "localhost", an IP literal in --lan mode, or a name given with
+//     --allow-host. A DNS-rebinding page reaches us with ITS hostname in Host,
+//     which is refused.
+//   - Origin header (WebSocket only): must be the very origin that served the
+//     page, i.e. scheme://<Host>. Browsers always send Origin on a WebSocket
+//     handshake and a page cannot forge it.
+type accessPolicy struct {
+	port       string          // listening port
+	lan        bool            // reachable from other machines: accept any IP-literal host
+	extraHosts map[string]bool // lower-case host names/addresses accepted besides loopback
+}
+
+func newAccessPolicy(port string, lan bool, extraHosts []string) *accessPolicy {
+	p := &accessPolicy{port: port, lan: lan, extraHosts: map[string]bool{}}
+	for _, h := range extraHosts {
+		h = strings.ToLower(strings.TrimSpace(h))
+		h = strings.TrimSuffix(strings.TrimPrefix(h, "["), "]")
+		if h != "" {
+			p.extraHosts[h] = true
+		}
+	}
+	return p
+}
+
+// splitHostPortDefault splits "host", "host:port" or "[v6]:port"; a missing
+// port becomes defPort. The host is lower-cased, without brackets or zone.
+func splitHostPortDefault(hostport, defPort string) (host, port string, ok bool) {
+	hostport = strings.TrimSpace(hostport)
+	if hostport == "" {
+		return "", "", false
+	}
+	h, p, err := net.SplitHostPort(hostport)
+	if err != nil {
+		// No port (or a bare IPv6 literal in brackets).
+		h = strings.TrimSuffix(strings.TrimPrefix(hostport, "["), "]")
+		p = defPort
+		if strings.ContainsAny(h, "[]") || (strings.Contains(h, ":") && net.ParseIP(h) == nil) {
+			return "", "", false
+		}
+	}
+	if i := strings.IndexByte(h, '%'); i >= 0 {
+		h = h[:i]
+	}
+	if h == "" || p == "" {
+		return "", "", false
+	}
+	return strings.ToLower(h), p, true
+}
+
+// hostAllowed validates a Host header value.
+func (p *accessPolicy) hostAllowed(hostHeader string) bool {
+	host, port, ok := splitHostPortDefault(hostHeader, "80")
+	if !ok || port != p.port {
+		return false
+	}
+	if host == "localhost" || p.extraHosts[host] {
+		return true
+	}
+	ip := net.ParseIP(host)
+	if ip == nil {
+		return false // an unexpected DNS name: rebinding, or a typo
+	}
+	return ip.IsLoopback() || p.lan
+}
+
+// originAllowed validates the Origin of a WebSocket handshake: it must be the
+// origin of the page this bridge serves, i.e. the same host:port as the Host
+// header (itself validated). A missing Origin is refused: every browser sends
+// one, and nothing else is meant to use this endpoint.
+func (p *accessPolicy) originAllowed(r *http.Request) bool {
+	if !p.hostAllowed(r.Host) {
+		return false
+	}
+	origin := r.Header.Get("Origin")
+	if origin == "" {
+		return false
+	}
+	u, err := url.Parse(origin)
+	if err != nil || u.Host == "" {
+		return false
+	}
+	defPort := "80"
+	switch strings.ToLower(u.Scheme) {
+	case "http":
+	case "https":
+		defPort = "443" // behind a TLS-terminating proxy; ports are compared below
+	default:
+		return false
+	}
+	oHost, oPort, ok := splitHostPortDefault(u.Host, defPort)
+	if !ok {
+		return false
+	}
+	rHost, rPort, ok := splitHostPortDefault(r.Host, "80")
+	if !ok {
+		return false
+	}
+	return oHost == rHost && oPort == rPort
+}
+
+// guardHost rejects any request whose Host header is not one of ours.
+func (p *accessPolicy) guardHost(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !p.hostAllowed(r.Host) {
+			log.Printf("refused request with Host %q from %s", r.Host, r.RemoteAddr)
+			http.Error(w, "forbidden host", http.StatusForbidden)
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+// validDialPort accepts a decimal TCP port in 1..65535.
+func validDialPort(port string) bool {
+	n, err := strconv.Atoi(port)
+	return err == nil && n >= 1 && n <= 65535
+}
 
 func main() {
 	addr := flag.String("addr", "127.0.0.1:8080", "listen address host:port")
 	lan := flag.Bool("lan", false, "listen on all interfaces so other devices (e.g. a phone) can use this bridge")
 	noBrowser := flag.Bool("no-browser", false, "do not auto-open the default browser")
 	webDir := flag.String("web", "", "serve the web UI from this directory instead of the embedded copy (dev)")
+	allowHost := flag.String("allow-host", "", "extra host names accepted in the Host header, comma-separated (e.g. mypc.local); IP addresses need none")
 	flag.Parse()
 
 	listenAddr := *addr
@@ -86,16 +224,32 @@ func main() {
 		static = http.FS(sub)
 	}
 
-	mux := http.NewServeMux()
-	mux.HandleFunc("/tcp", handleTCP)
-	mux.Handle("/", http.FileServer(static))
-
 	ln, err := net.Listen("tcp", listenAddr)
 	if err != nil {
 		log.Fatalf("listen %s: %v", listenAddr, err)
 	}
 
-	_, port, _ := net.SplitHostPort(ln.Addr().String())
+	lnHost, port, _ := net.SplitHostPort(ln.Addr().String())
+
+	// --addr with a specific non-loopback address (or an unspecified one) means
+	// the user wants the bridge reachable from other machines, like --lan.
+	var extraHosts []string
+	if *allowHost != "" {
+		extraHosts = strings.Split(*allowHost, ",")
+	}
+	reachable := *lan
+	if ip := net.ParseIP(lnHost); ip != nil {
+		if ip.IsUnspecified() {
+			reachable = true
+		} else if !ip.IsLoopback() {
+			extraHosts = append(extraHosts, ip.String())
+		}
+	}
+	policy := newAccessPolicy(port, reachable, extraHosts)
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("/tcp", policy.handleTCP)
+	mux.Handle("/", http.FileServer(static))
 	localURL := fmt.Sprintf("http://127.0.0.1:%s/", port)
 
 	fmt.Println("MeshCore OTA bridge")
@@ -111,7 +265,18 @@ func main() {
 		go openBrowser(localURL)
 	}
 
-	srv := &http.Server{Handler: mux}
+	// Timeouts: a client that never finishes its request (or never reads the
+	// answer) must not hold a connection forever. They only govern plain HTTP:
+	// upgrade() clears the deadlines on the hijacked connection, so a WebSocket
+	// lasts as long as the OTA needs.
+	srv := &http.Server{
+		Handler:           policy.guardHost(mux),
+		ReadHeaderTimeout: 10 * time.Second,
+		ReadTimeout:       30 * time.Second,
+		WriteTimeout:      60 * time.Second,
+		IdleTimeout:       2 * time.Minute,
+		MaxHeaderBytes:    64 * 1024,
+	}
 	if err := srv.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
 		log.Fatalf("serve: %v", err)
 	}
@@ -119,11 +284,22 @@ func main() {
 
 // handleTCP upgrades the request to a WebSocket, dials the companion's TCP
 // endpoint given by the host/port query params, then pumps bytes both ways.
-func handleTCP(w http.ResponseWriter, r *http.Request) {
+func (p *accessPolicy) handleTCP(w http.ResponseWriter, r *http.Request) {
+	// Before anything else, and before the upgrade: only the page served by
+	// this bridge may open the tunnel.
+	if !p.originAllowed(r) {
+		log.Printf("refused /tcp from origin %q (host %q, peer %s)", r.Header.Get("Origin"), r.Host, r.RemoteAddr)
+		http.Error(w, "forbidden origin", http.StatusForbidden)
+		return
+	}
+	if r.Method != http.MethodGet {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
 	host := r.URL.Query().Get("host")
 	port := r.URL.Query().Get("port")
-	if host == "" || port == "" {
-		http.Error(w, "missing host/port", http.StatusBadRequest)
+	if host == "" || !validDialPort(port) {
+		http.Error(w, "missing or invalid host/port", http.StatusBadRequest)
 		return
 	}
 
@@ -139,7 +315,7 @@ func handleTCP(w http.ResponseWriter, r *http.Request) {
 	tcp, err := net.DialTimeout("tcp", addr, dialTimeout)
 	if err != nil {
 		log.Printf("dial %s failed: %v", addr, err)
-		_ = ws.writeText("error " + err.Error())
+		_ = ws.writeText(dialErrorText)
 		return
 	}
 	defer tcp.Close()
@@ -229,6 +405,9 @@ func upgrade(w http.ResponseWriter, r *http.Request) (*wsConn, error) {
 	if err != nil {
 		return nil, err
 	}
+	// The hijacked connection inherits the server's read/write deadlines: clear
+	// them, a WebSocket stays open for the whole OTA.
+	_ = conn.SetDeadline(time.Time{})
 	resp := "HTTP/1.1 101 Switching Protocols\r\n" +
 		"Upgrade: websocket\r\n" +
 		"Connection: Upgrade\r\n" +

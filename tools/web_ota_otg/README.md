@@ -82,8 +82,45 @@ En mode `USB`, il tente :
   - envoie `tempradio` à la cible avant OTA
   - bascule le client USB sur le même preset
   - restaure le preset radio du client en fin d'OTA
+  - **allonge d'elle-même la durée demandée** si le transfert estimé (taille du payload,
+    preset choisi, marge de 50 % + 2 min) ne tient pas dans la `Durée (min)` saisie, dans la
+    limite de 240 min : le preset temporaire expire tout seul côté cible, et une durée trop
+    courte coupait le transfert en route. La valeur saisie n'est pas modifiée, l'allongement
+    est écrit dans le journal.
+- **Garde-fous avant d'émettre** :
+  - sans preset temporaire sur un preset lent (transfert estimé à plus de 15 min, ou preset
+    plus lent que SF8/BW250 environ), l'outil demande confirmation : le companion émettrait
+    presque en continu sur le canal du mesh pendant toute la durée, hors duty-cycle ;
+  - un `.bin` / `.bin.gz` qui se présente comme une image ESP32 (premier octet `0xE9`) doit
+    être une **application** : l'image « fusionnée » (bootloader + table de partitions +
+    application, celle qu'on flashe par USB à l'offset 0) est refusée, et une image sans
+    descripteur d'application (bootloader seul) demande confirmation ; une cible qui
+    annonce `gz=0` (ESP32) refuse un fichier qui ne commence pas par `0xE9`.
+- **Identité de carte** (détection optionnelle) : si la cible annonce `board=<id>` dans sa
+  réponse START **et** que l'image contient le marqueur `MCOTA-BOARD:<id>` (ASCII, terminé
+  par un octet nul), les deux sont comparés. S'ils diffèrent, l'envoi est bloqué et ne
+  repart que sur confirmation explicite. Si l'un des deux manque — firmware ou image
+  antérieurs à ce marqueur — le journal le note et rien ne change.
 - Reprise de session si `start ota` retourne `already running` (le `BEGIN` n'est pas renvoyé, y compris à offset 0).
-- Annulation propre : l'abort est confirmé (retry + fallback texte) pour ne pas laisser de session armée sur la cible.
+  Pour que la reprise soit possible, une cible simplement **muette** (checkpoints `STATUS` en
+  timeout, aucune réponse invalide) ne reçoit plus d'`ABORT` : sa session reste ouverte, et
+  relancer l'OTA avec le même fichier reprend à l'offset atteint (la cible referme seule une
+  session sans suite, après environ 5 min). Les erreurs définitives (réponse incohérente,
+  image refusée, stagnation) referment toujours la session, et une réponse `OTA idle` /
+  `OTA not started` arrête le transfert tout de suite au lieu d'épuiser dix essais.
+- Annulation propre : l'abort est confirmé (retry + fallback texte) pour ne pas laisser de session armée sur la cible,
+  y compris quand l'annulation tombe pendant le `END`, un checkpoint ou une réparation. Elle
+  est aussi prise en compte pendant la bascule radio et ses sondes.
+- **Restauration après interruption** : preset radio, airtime factor, RXPS du companion et
+  chemin d'origine du contact sont notés dans le navigateur (`localStorage`) avant d'être
+  modifiés, par companion (clé publique). Si l'OTA s'interrompt (onglet fermé, plantage,
+  lien coupé) ils sont remis au prochain branchement de ce companion, ou au lancement
+  suivant. Un réglage n'est retiré de la note que lorsque le companion a confirmé sa
+  restauration, et une valeur d'origine déjà notée n'est jamais remplacée.
+- **Cadence en arrière-plan** : les temporisations du transfert tournent dans un Web Worker,
+  que les navigateurs ne brident pas quand l'onglet n'est plus au premier plan. S'il n'est
+  pas disponible (page ouverte en `file://`, par exemple), l'outil garde les minuteries de
+  la page et le journal le dit : laisser alors l'onglet au premier plan.
 - Détection de stagnation : l'OTA s'arrête avec un message clair après plusieurs resynchronisations sans progression (lien asymétrique).
 - Statistiques en fin d'OTA : durée et ratio d'échecs chunks.
 
@@ -98,6 +135,18 @@ En mode `USB`, il tente :
 build_flags =
   ...
   -D MESH_LORA_OTA
+```
+
+## Tests
+
+Sans dépendance, depuis la racine du dépôt :
+
+```bash
+node tools/tests/web_ota_parsers_check.cjs       # réponses STATUS/START, MD5, marqueur de carte, restauration en attente
+node tools/tests/web_ota_session_check.cjs       # annulation, reprise, identité de carte face à une cible simulée
+node tools/tests/web_ota_contact_path_check.cjs  # lecture/réécriture du chemin d'un contact
+python tools/tests/dfu_zip_check.py              # lecteur de paquet DFU nRF52
+(cd tools/web_ota_otg && go test ./...)          # pont TCP
 ```
 
 ## Limitations connues
@@ -151,6 +200,22 @@ TCP brute (et le mode TCP des companions n'expose pas de WebSocket). Le petit po
 - il **sert cette même page** en local (`http://127.0.0.1:8080`) ;
 - il expose `ws://127.0.0.1:8080/tcp?host=<ip>&port=<port>` et **relaie les octets**
   bruts ↔ la socket TCP du companion (aucun parsing, aucune modif firmware).
+
+Ce relais n'est ouvert **qu'à la page servie par le pont** : sans contrôle, n'importe
+quelle page web ouverte dans le navigateur aurait pu s'en servir comme tunnel TCP vers le
+réseau local. Le pont vérifie donc :
+
+- l'en-tête `Origin` du WebSocket, qui doit être l'origine de la page (`http://<hôte>:<port>`
+  identique à l'en-tête `Host`) ; une requête sans `Origin` est refusée ;
+- l'en-tête `Host` de toute requête : `127.0.0.1`, `localhost` ou `[::1]` sur le port
+  d'écoute ; avec `--lan`, toute adresse IP littérale (jamais un nom DNS, ce qui écarte le
+  *DNS rebinding*). Pour ouvrir la page par un nom (`http://monpc.local:8080/`), le déclarer
+  avec `--allow-host monpc.local`.
+
+Conséquence : pour le mode TCP, la page doit être chargée **depuis le pont**, pas depuis
+`python -m http.server` ni en `file://` (c'était déjà le cas : le relais n'existe que là). Un échec de connexion au companion ne renvoie plus à la page
+qu'un message générique ; le détail (refus, délai, hôte injoignable) reste dans la console
+du pont.
 
 C'est un binaire Go **autonome, sans dépendance** (un seul `.exe` sous Windows,
 équivalents macOS/Linux), buildé depuis ce dossier.
@@ -207,7 +272,11 @@ Options pour l'utilisateur, de la plus simple à la plus robuste :
 ./meshcore-ota-bridge.exe              # sert 127.0.0.1:8080 et ouvre le navigateur
 ./meshcore-ota-bridge.exe --lan        # aussi joignable depuis le LAN (ex. un téléphone)
 ./meshcore-ota-bridge.exe --addr 127.0.0.1:9000 --no-browser
+./meshcore-ota-bridge.exe --lan --allow-host monpc.local   # page ouverte par un nom d'hôte
 ```
+
+Tests du pont (contrôle `Origin` / `Host`, message d'erreur générique) : `go test ./...`
+depuis ce dossier.
 
 - **Windows / macOS / Linux** : double-clic (ou lancement CLI) → le navigateur
   s'ouvre sur la page → choisir `TCP (companion WiFi)`, saisir `ip:port` du
@@ -230,7 +299,7 @@ Options pour l'utilisateur, de la plus simple à la plus robuste :
    pour confirmer que la cible répond sans relais avant de lancer quoi que ce soit.
 6. (Optionnel) renseigner `Mot de passe` pour faire un login avant OTA.
 7. Sélectionner le firmware `.bin`, `.bin.gz`, `.uf2`, ou `.hex` / `.zip` (nRF52).
-8. (Optionnel) activer `Preset OTA temporaire` et régler `freq,bw,sf,cr` (défaut : `869.525,250,6,5` : canal 250 kHz entièrement dans la sous-bande 869,40-869,65 MHz à 27 dBm, et SF6 qui gagne ~2,5 dB sur SF5 sans ralentir un transfert de toute façon limité par le BLE).
+8. (Optionnel) activer `Preset OTA temporaire` et régler `freq,bw,sf,cr` (défaut : `869.525,250,6,5` : canal 250 kHz entièrement dans la sous-bande 869,40-869,65 MHz à 27 dBm, et SF6 qui gagne ~2,5 dB de portée sur SF5. Ce gain se paie en débit : à SF6 chaque paquet reste plus longtemps en l'air, donc le transfert est plus lent qu'à SF5 — voir *Performances et limites mesurées*. La différence ne disparaît que lorsque le lien avec le companion est déjà le facteur limitant, en BLE. Cible proche et lien confortable : SF5 est le plus rapide). La `Durée (min)` est allongée automatiquement si le transfert estimé n'y tient pas.
 9. Cliquer `Lancer l'OTA`.
 
 ## Réglages
@@ -246,7 +315,9 @@ En manuel, points de départ raisonnables :
 
 ## Performances et limites mesurées
 
-Chiffres relevés sur le terrain (SF5/BW250, cible RP2040 directe, ~197 Ko compressés) :
+Chiffres relevés sur le terrain à **SF5**/BW250 (cible RP2040 directe, ~197 Ko compressés).
+Le preset temporaire par défaut est SF6, choisi pour la portée : il est plus lent que ces
+chiffres, d'autant que chaque paquet dure plus longtemps en l'air.
 
 - **~1 min 40 – 1 min 45 par transfert**, soit ~1,9 ko/s effectifs. C'est le
   plancher avec un companion au firmware standard, borné par deux constantes de
