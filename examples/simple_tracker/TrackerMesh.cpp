@@ -81,6 +81,10 @@ void TrackerMesh::begin(FILESYSTEM* fs) {
   SensorMesh::begin(fs);
   _cfg_fs = fs;
   loadTrackerConfig();
+  if (!_group_ready) {
+    // not a debug trace: an unconfigured tracker must say why it stays silent
+    Serial.println("Tracker: no private group key set, position reports are DISABLED (tracker group.psk <key>)");
+  }
 #if defined(ESP32)
   if (_sleep_enabled && esp_reset_reason() == ESP_RST_DEEPSLEEP) {
     _next_measure_millis = millis() + TRACKER_SLEEP_DRAIN_RECHECK_MS;
@@ -356,12 +360,6 @@ void TrackerMesh::syncRTCFromGPS(const GPSState& gps) {
   }
 }
 
-void TrackerMesh::applyGroupPolicyGuard() {
-  if (_group_psk_is_default && strcmp(_group_name, "Public") != 0) {
-    _group_ready = false;
-  }
-}
-
 File TrackerMesh::openConfigForRead() {
 #if defined(NRF52_PLATFORM) || defined(STM32_PLATFORM)
   return _cfg_fs->open(TRACKER_CONFIG_PATH, FILE_O_READ);
@@ -470,15 +468,22 @@ bool TrackerMesh::loadTrackerConfig() {
     _min_sats = TRACKER_DEFAULT_MIN_SATS;
   }
   StrHelper::strncpy(_group_name, cfg.group_name, sizeof(_group_name));
-  StrHelper::strncpy(_group_psk, cfg.group_psk, sizeof(_group_psk));
-
-  char normalized_b64[GROUP_PSK_SIZE];
-  if (!configureGroupChannel(_group_psk, normalized_b64, sizeof(normalized_b64))) {
-    _group_ready = false;
-  } else {
-    StrHelper::strncpy(_group_psk, normalized_b64, sizeof(_group_psk));
+  // A key that was never customised is not taken from the file: the build default set up by
+  // the constructor applies (none, unless given at build time). Files written by older
+  // builds hold the Public key there.
+  if (!_group_psk_is_default) {
+    char stored_psk[GROUP_PSK_SIZE];
+    char normalized_b64[GROUP_PSK_SIZE];
+    StrHelper::strncpy(stored_psk, cfg.group_psk, sizeof(stored_psk));
+    if (configureGroupChannel(stored_psk, normalized_b64, sizeof(normalized_b64))) {
+      StrHelper::strncpy(_group_psk, normalized_b64, sizeof(_group_psk));
+    } else {
+      // unusable stored key (corrupt, or Public): no channel, no reports
+      memset(&_group_channel, 0, sizeof(_group_channel));
+      _group_psk[0] = 0;
+      _group_ready = false;
+    }
   }
-  applyGroupPolicyGuard();
 
   TRACKER_DBG("config loaded: interval=%lus timeout=%lus sleep=%s fix=%s min_sats=%u group=%s",
     (unsigned long)_interval_secs,
@@ -576,20 +581,47 @@ bool TrackerMesh::decodeGroupSecret(const char* input, uint8_t* out_secret, int&
   return true;
 }
 
+bool TrackerMesh::isPublicChannelSecret(const uint8_t* secret, int len) {
+  // the well-known key of the "Public" channel (izOH6cXN6mrJ5e26oRXNcg==)
+  static const uint8_t public_key[16] = {
+    0x8b, 0x33, 0x87, 0xe9, 0xc5, 0xcd, 0xea, 0x6a, 0xc9, 0xe5, 0xed, 0xba, 0xa1, 0x15, 0xcd, 0x72
+  };
+  if (len != 16 && len != 32) {
+    return false;
+  }
+  if (memcmp(secret, public_key, 16) != 0) {
+    return false;
+  }
+  for (int i = 16; i < len; i++) {   // 32-byte form: Public key padded with zeroes
+    if (secret[i] != 0) {
+      return false;
+    }
+  }
+  return true;
+}
+
+// Sets the report channel from a key. On failure the current channel is left as it was.
+// This is the only place that makes the channel ready: without a valid private key
+// (none set, bad key, or the Public key) the tracker sends nothing.
 bool TrackerMesh::configureGroupChannel(const char* key_input, char* canonical_b64, size_t canonical_b64_len) {
-  memset(_group_channel.secret, 0, sizeof(_group_channel.secret));
+  uint8_t secret[sizeof(_group_channel.secret)];
+  memset(secret, 0, sizeof(secret));
 
   int len = 0;
-  if (decodeGroupSecret(key_input, _group_channel.secret, len, canonical_b64, canonical_b64_len)) {
-    mesh::Utils::sha256(_group_channel.hash, sizeof(_group_channel.hash), _group_channel.secret, len);
-    _group_ready = true;
-    TRACKER_DBG("group channel configured (secret_len=%d)", len);
-    return true;
+  if (!decodeGroupSecret(key_input, secret, len, canonical_b64, canonical_b64_len)) {
+    TRACKER_DBG("group channel config failed: no key or invalid key");
+    return false;
+  }
+  if (isPublicChannelSecret(secret, len)) {
+    TRACKER_DBG("group channel config refused: Public channel key");
+    return false;
   }
 
-  _group_ready = false;
-  TRACKER_DBG("group channel config failed (decoded_len=%d)", len);
-  return false;
+  memcpy(_group_channel.secret, secret, sizeof(_group_channel.secret));
+  mesh::Utils::sha256(_group_channel.hash, sizeof(_group_channel.hash), _group_channel.secret, len);
+  _group_ready = true;
+  TRACKER_DBG("group channel configured (secret_len=%d)", len);
+  return true;
 }
 
 void TrackerMesh::sendTrackerFixJson(float lat, float lon, float alt, int sats, bool speed_ok, float speed_kmh, bool course_ok, float course_deg, bool cached, uint32_t cached_age_secs, uint32_t fix_secs) {
@@ -715,7 +747,7 @@ bool TrackerMesh::groupTextFits(const char* text) {
 
 void TrackerMesh::sendGroupText(const char* text) {
   if (!_group_ready) {
-    TRACKER_DBG("skip group send: group not ready for '%s' (set tracker group.psk ...)", _group_name);
+    TRACKER_DBG("skip group send: no private group key (set tracker group.psk ...)");
     return;
   }
 

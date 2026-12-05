@@ -13,7 +13,7 @@ bool TrackerMesh::handleCustomCommand(uint32_t sender_timestamp, char* command, 
 bool TrackerMesh::handleTrackerStatusCommand(char* command, char* reply) {
   if (strcmp(command, "tracker") == 0 || strcmp(command, "tracker status") == 0) {
     snprintf(reply, TRACKER_CLI_REPLY_SIZE,
-      "tracker: interval=%lus timeout=%lus sleep=%s fix=%s min_sats=%u min_age=%us group=%s extpower=%s",
+      "tracker: interval=%lus timeout=%lus sleep=%s fix=%s min_sats=%u min_age=%us group=%s tx=%s extpower=%s",
       (unsigned long)_interval_secs,
       (unsigned long)_gps_timeout_secs,
       _sleep_enabled ? "on" : "off",
@@ -21,6 +21,7 @@ bool TrackerMesh::handleTrackerStatusCommand(char* command, char* reply) {
       (unsigned)_min_sats,
       (unsigned)_min_live_fix_age_secs,
       _group_name,
+      _group_ready ? "on" : "OFF(no key)",
       _ignore_external_power ? "ignore" : "pause");
     return true;
   }
@@ -31,6 +32,12 @@ bool TrackerMesh::handleTrackerStatusCommand(char* command, char* reply) {
   }
 
   if (strcmp(command, "tracker group") == 0) {
+    if (!_group_ready) {
+      snprintf(reply, TRACKER_CLI_REPLY_SIZE,
+        "group=%s psk=none: reports DISABLED, set a private key with: tracker group.psk <key>",
+        _group_name);
+      return true;
+    }
     snprintf(reply, TRACKER_CLI_REPLY_SIZE, "group=%s psk=%s (%s) hash=%02X%02X%02X%02X",
       _group_name,
       _group_psk,
@@ -157,15 +164,12 @@ bool TrackerMesh::handleTrackerGroupCommand(char* command, char* reply) {
     if (strlen(&command[19]) == 0) {
       strcpy(reply, "Error: group name cannot be empty");
     } else {
+      // the name is only a label: the channel is defined by its key
       StrHelper::strncpy(_group_name, &command[19], sizeof(_group_name));
-      if (_group_psk_is_default && strcmp(_group_name, "Public") != 0) {
-        _group_ready = false;
-        strcpy(reply, "OK (set tracker group.psk <base64-psk>)");
-      } else {
-        if (_group_psk_is_default) {
-          configureGroupChannel(_group_psk);
-        }
+      if (_group_ready) {
         strcpy(reply, "OK");
+      } else {
+        strcpy(reply, "OK (reports disabled: set tracker group.psk <key>)");
       }
       persistTrackerConfig();
     }
@@ -180,7 +184,7 @@ bool TrackerMesh::handleTrackerGroupCommand(char* command, char* reply) {
       persistTrackerConfig();
       strcpy(reply, "OK");
     } else {
-      strcpy(reply, "Error: invalid group key (16 or 32 bytes, as base64 or hex)");
+      strcpy(reply, "Error: invalid group key (16 or 32 bytes, base64 or hex; Public key refused)");
     }
     return true;
   }

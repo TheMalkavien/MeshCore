@@ -99,7 +99,6 @@ private:
   void formatGPSStatus(char* reply, size_t reply_len);
   void syncRTCFromGPS(const GPSState& gps);
 
-  void applyGroupPolicyGuard();
   File openConfigForRead();
   File openConfigForWrite();
   bool persistTrackerConfig();
@@ -109,6 +108,7 @@ private:
   static int hexNibble(char c);
   static bool isHexString(const char* s, size_t n);
   static bool hexToBytes(const char* s, size_t n, uint8_t* out);
+  static bool isPublicChannelSecret(const uint8_t* secret, int len);
   bool decodeGroupSecret(const char* input, uint8_t* out_secret, int& out_len, char* canonical_b64, size_t canonical_b64_len);
   bool configureGroupChannel(const char* key_input, char* canonical_b64 = NULL, size_t canonical_b64_len = 0);
 

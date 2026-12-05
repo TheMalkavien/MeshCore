@@ -30,8 +30,11 @@
   #define TRACKER_DEFAULT_GROUP_NAME "tracker"
 #endif
 
+// No default key: a tracker reports nothing until a private group key is set with
+// 'tracker group.psk <key>' (or given at build time with -D TRACKER_DEFAULT_GROUP_PSK).
+// The well-known Public channel key is refused: positions are not flooded to everyone.
 #ifndef TRACKER_DEFAULT_GROUP_PSK
-  #define TRACKER_DEFAULT_GROUP_PSK "izOH6cXN6mrJ5e26oRXNcg=="
+  #define TRACKER_DEFAULT_GROUP_PSK ""
 #endif
 
 #ifndef TRACKER_DEFAULT_SLEEP_ENABLED

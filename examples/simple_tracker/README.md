@@ -23,6 +23,14 @@ position is sent instead and flagged (`age` = seconds since that fix, when known
 
 `{"lat":..,"lon":..,"alt":..,"fix":"cached","age":..,"fix_s":..,"bat":..}`
 
+## Report channel
+
+There is no default channel. Until a private group key is set with `tracker group.psk <key>`
+(16 or 32 bytes, base64 or hex), the tracker sends no report; `tracker status` then shows
+`tx=OFF(no key)` and a notice is printed on the serial console at boot. The key of the
+well-known Public channel is refused. A key can also be given at build time with
+`-D TRACKER_DEFAULT_GROUP_PSK='"<key>"'`.
+
 ## Custom commands
 
 - `tracker` or `tracker status`
