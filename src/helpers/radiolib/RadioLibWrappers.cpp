@@ -546,8 +546,7 @@ bool RadioLibWrapper::prepareForSleep() {
 }
 
 void RadioLibWrapper::applyDefaultRxPowerSaving(uint8_t sf, float bw) {
-#if (defined(RXPS_DEFAULT_ENABLED) && RXPS_DEFAULT_ENABLED) || \
-    (!defined(RXPS_DEFAULT_ENABLED) && defined(MLK_RP2040_LOWPOWER) && MLK_RP2040_LOWPOWER)
+#if RX_POWERSAVING_BUILD_DEFAULT
   uint32_t rx_us, sleep_us;
   if (supportsRxPowerSaving() && calcRxPowerSavingLevel(
       RX_POWERSAVING_BALANCED_LEVEL, sf, bw, RX_POWERSAVING_PROFILE_PREAMBLE,

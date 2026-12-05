@@ -28,6 +28,7 @@ class CustomLR1110 : public LR1110 {
 
     int16_t applyMeshCoreTcxoDelay() {
       if (tcxoVoltage <= 0.0f) return RADIOLIB_ERR_NONE;
+      if (tcxoDelay == (uint32_t)MC_TCXO_DELAY_US) return RADIOLIB_ERR_NONE;   // RadioLib's value: nothing to redo
       int16_t err = setTCXO(tcxoVoltage, MC_TCXO_DELAY_US);
       if (err != RADIOLIB_ERR_NONE) return err;
       err = calibrate(0x3F);          // all blocks; setTCXO moved the gating window
