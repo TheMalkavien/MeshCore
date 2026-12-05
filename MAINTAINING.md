@@ -93,17 +93,30 @@ stack (that branch is up to date, the others are not) and makes the next
 rebase drop the merge and replay badly. Updating from upstream is
 `./tools/restack.sh rebase`, applied to the *whole* stack, never to one branch.
 
-**Never rebase a branch by hand before running the script.** `restack.sh`
-computes every branch's old base from the state it finds. If you have already
-moved one, its old tip is no longer an ancestor of its children, the computed
-bases are wrong, and the parent's commits get replayed a second time on top of
-themselves. It is all-or-nothing: let the script do the whole stack, or none.
+**Let the script place the branches.** `restack.sh` remembers, under
+`refs/restack/base/<branch>`, the commit each branch's own commits start from —
+its parent's tip the last time the script placed it. That is what lets it replay
+only a branch's own commits when the parent has since moved: after upstream
+advanced, after you amended a branch in the middle of a chain, or when a run
+stopped on a conflict and is started again.
 
-> This includes "just this one branch, to get past a conflict". If you do end up
-> rebasing by hand — resolving a conflict the script stopped on is exactly that —
-> finish the whole stack by hand too, with an explicit
-> `git rebase --onto <parent> <the parent's previous tip> <branch>` for each
-> remaining branch. Re-running the script mid-way is what corrupts the stack.
+> Resolving a conflict the script stopped on (`git rebase --continue`) and
+> running `rebase` again is supported: the remaining branches still find their
+> real base. What the script cannot see is a branch you moved **by hand, to
+> somewhere it did not expect**, before it ever recorded a base for it. Each line
+> of the output ends with the number of commits the branch owns
+> (`onto <parent> (3 own)`): if that number is not the one you expect, stop and
+> restore from the backup refs (§ below) before going further.
+
+**Every run is backed up.** Before `rebase` moves anything, and before
+`integrate` rewrites the integration branch, the tips are saved under
+`refs/restack/backup/<date-time>/<branch>`. They are plain refs: not branches,
+never pushed. The last 10 sets are kept (`RESTACK_KEEP_BACKUPS`).
+
+```bash
+git for-each-ref refs/restack/backup                       # what is saved
+git branch -f feature/x refs/restack/backup/<stamp>/feature/x
+```
 
 **A clean merge proves nothing. Only a build does.** See §6.
 
@@ -214,13 +227,16 @@ $ ./tools/restack.sh rebase
 ### Example — a conflict during `rebase`
 
 ```
-  feature/core-enhancements          conflict - resolve, then: git rebase --continue
-
+  feature/core-enhancements          conflict
 UU src/MeshCore.h
+
+  In C:/Users/you/MeshCore:
+    resolve, 'git add', 'git rebase --continue' - then run 'restack.sh rebase' again.
 ```
 
 Upstream changed something your branch also touches. Fix it where it belongs —
-in the branch:
+in the branch, **in the worktree the message names** (a branch checked out in
+another worktree is rebased over there):
 
 ```bash
 code src/MeshCore.h              # resolve
@@ -229,8 +245,13 @@ git rebase --continue
 ./tools/restack.sh rebase        # re-run; branches already done are skipped
 ```
 
-Re-running is safe: the script reports `already on <parent>` for anything whose
-old base is already the parent's tip, and moves on.
+Re-running is safe: the bases of the branches the script had not reached yet
+were recorded before anything moved, so they are replayed with their own commits
+only. Anything already placed reports `already on <parent>`.
+
+If the line says `git refused to rebase` instead of `conflict`, nothing was
+replayed: the message below it is git's own (a locked worktree, a rebase already
+in progress there, …).
 
 ### Example — a conflict during `integrate`
 
@@ -243,20 +264,32 @@ old base is already the parent's tip, and moves on.
 ```
 
 Two of *your own* branches now contradict each other. `patch_public` was **not**
-touched — you are on a scratch branch, and aborting costs nothing.
+touched — you are on a detached HEAD, and aborting costs nothing. The script
+prints the two ways out, with the full path of a copy of itself (`tools/` does
+not exist in the half-merged tree):
 
-Never resolve it here. A resolution made in the integration is thrown away with
+```bash
+bash "<path printed>" integrate --abort      # drop it, back to where you were
+bash "<path printed>" integrate --continue   # after resolving and 'git commit'
+```
+
+Prefer `--abort`. A resolution made in the integration is thrown away with
 the branch it lives on, so you will make the same one at every regeneration,
 forever, and `rerere` will start replaying it whether or not it is still right.
 Fix it where it belongs and the conflict stops existing:
 
 ```bash
-git merge --abort
+bash "<path printed>" integrate --abort
 git checkout feature/repeater-flood-retry
 # fix, commit
 ./tools/restack.sh rebase
 ./tools/restack.sh integrate
 ```
+
+`--continue` is for when you need the integration built now and will fix the
+branch afterwards. Simply running `integrate` again does not work — it would
+start over and stop on the same conflict — so the script refuses until one of
+the two is chosen.
 
 **Ask first whether it belongs in one branch at all.** Two branches editing the
 same lines, both correct, usually means they have each grown a copy of
@@ -273,8 +306,10 @@ branch has no legitimate claim on those lines.
 
 All source branches were rewritten, so this is a force push. It lists what moves,
 warns that it cannot tell whether you built, and asks before doing anything. It
-uses `--force-with-lease`, never plain `--force`: that refuses if someone (or
-another machine of yours) pushed in the meantime.
+uses `--force-with-lease --force-if-includes`, never plain `--force`: that
+refuses if someone (or another machine of yours) pushed commits this clone has
+never had. The lease alone would not — the script fetches just before, which
+renews it. The push is also `--atomic`: the whole set moves, or none of it.
 
 **Push all of them, not just `patch_public`.** The branches are the source of
 truth; leaving them behind on origin gives you an up-to-date integration sitting
