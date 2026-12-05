@@ -15,8 +15,29 @@ RTC_NOINIT_ATTR uint32_t _rtc_backup_magic;
 
 #include <SPIFFS.h>
 
+#if defined(EVENT_DRIVEN_LOOP) && defined(CONFIG_PM_ENABLE)
+#include <esp_pm.h>
+
+// The event-driven profiles rely on automatic light sleep rather than on
+// ESP32Board::sleep(), so inhibit_sleep alone does not keep the Wi-Fi AP and
+// AsyncTCP awake. Held until the reboot that ends the OTA.
+static void holdNoLightSleepForOTA() {
+  static esp_pm_lock_handle_t lock = nullptr;
+  static bool held = false;
+  if (held) return;
+  if (lock == nullptr &&
+      esp_pm_lock_create(ESP_PM_NO_LIGHT_SLEEP, 0, "meshcore_ota", &lock) != ESP_OK) {
+    return;
+  }
+  held = esp_pm_lock_acquire(lock) == ESP_OK;
+}
+#endif
+
 bool ESP32Board::startOTAUpdate(const char* id, char reply[]) {
   inhibit_sleep = true;   // prevent sleep during OTA
+#if defined(EVENT_DRIVEN_LOOP) && defined(CONFIG_PM_ENABLE)
+  holdNoLightSleepForOTA();
+#endif
   WiFi.softAP("MeshCore-OTA", NULL);
 
   sprintf(reply, "Started: http://%s/update", WiFi.softAPIP().toString().c_str());
