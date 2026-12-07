@@ -453,7 +453,7 @@ void CommonCLI::handleCommand(uint32_t sender_timestamp, char* command, char* re
       if (_board->hasIdleSleepProfile()) {   // only boards whose sleep() does something
         _prefs->powersaving_enabled = 1;
         savePrefs();
-        strcpy(reply, "on - USB off after 1 min idle");
+        strcpy(reply, "on - USB off after 1 min if USB is idle");
       } else {
         strcpy(reply, "Board not supported");
       }

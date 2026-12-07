@@ -283,6 +283,8 @@ public:
   void begin();
   void loop();
 
+  bool isTransmitting() const { return outbound != nullptr; }
+
 #if defined(EVENT_DRIVEN_LOOP)
   /**
    * \brief  Milliseconds an event-driven loop may block before the dispatcher (or the
