@@ -13,6 +13,10 @@
   // in flight, IRQ not serviced yet, or it could not be put back in RX), do not idle.
   extern "C" bool meshcore_radio_prepare_for_sleep(void) __attribute__((weak));
 
+  // Optional board hook: idle until 'ms' have passed or an interrupt fires, possibly with
+  // a deeper sleep than a bare WFE. Returns false to let the plain WFE below run instead.
+  extern "C" bool meshcore_board_idle_wait(uint32_t ms) __attribute__((weak));
+
   // Longest idle while a noise floor batch is collecting its one-sample-per-loop.
   #define NOISE_FLOOR_SAMPLING_NAP_MILLIS   5
 #endif
@@ -187,7 +191,7 @@ void Dispatcher::loop() {
     if (sleep_ms > NOISE_FLOOR_SAMPLING_NAP_MILLIS && _radio->isNoiseFloorSampling()) {
       sleep_ms = NOISE_FLOOR_SAMPLING_NAP_MILLIS;
     }
-    if (sleep_ms > 0) {
+    if (sleep_ms > 0 && !(meshcore_board_idle_wait && meshcore_board_idle_wait(sleep_ms))) {
       best_effort_wfe_or_timeout(make_timeout_time_ms(sleep_ms));
     }
   }
