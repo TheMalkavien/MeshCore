@@ -36,8 +36,8 @@ static bool isUsbOffCommand(const char *cmd) {
 
 // For power saving
 #if defined(RP2040_PLATFORM)
-static unsigned long lastActive = 0;        // last time there was work to do
-static unsigned long nextSleepinSecs = 60;  // first low-power entry is 1 minute after boot
+static uint32_t lastIdleProfileCheckMs = 0;
+static uint32_t idleProfileCheckIntervalMs = 60000;
 #else
 unsigned long POWERSAVING_FIRSTSLEEP_SECS = 120; // The first sleep (if enabled) from boot
 #endif
@@ -226,18 +226,15 @@ void loop() {
   external_watchdog.loop();
 #endif
 #if defined(RP2040_PLATFORM)
-  // RP2040 has no timed sleep: board.sleep() does not block, it parks the board in a
-  // low clock / USB-off profile that keeps receiving (see WaveshareBoard::sleep(); a no-op
-  // on boards that do not implement it). So this tracks idleness instead of sleeping in a
-  // loop: enter the profile after 60s without pending work, then re-evaluate every 5s.
-  if (the_mesh.getNodePrefs()->powersaving_enabled) {
-    if (the_mesh.hasPendingWork()) {
-      lastActive = millis();   // keep postponing while work is pending
-    } else if (the_mesh.millisHasNowPassed(lastActive + nextSleepinSecs * 1000)) {
-      board.sleep(30);     // 'secs' is ignored
-      lastActive = millis();
-      nextSleepinSecs = 5;
-    }
+  // Check after one minute regardless of the packet queue. If the radio is
+  // transmitting, wait for that send to finish. The board checks USB and OTA.
+  const uint32_t now = millis();
+  if (the_mesh.getNodePrefs()->powersaving_enabled &&
+      now - lastIdleProfileCheckMs >= idleProfileCheckIntervalMs &&
+      !the_mesh.isTransmitting()) {
+    board.sleep(0);
+    lastIdleProfileCheckMs = millis();
+    idleProfileCheckIntervalMs = 5000;
   }
 #else
   if (the_mesh.getNodePrefs()->powersaving_enabled && !the_mesh.hasPendingWork()) {

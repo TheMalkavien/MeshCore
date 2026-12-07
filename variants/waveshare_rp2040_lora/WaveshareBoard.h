@@ -9,7 +9,9 @@
 
 #if defined(ARDUINO_ARCH_RP2040)
   #include <hardware/clocks.h>
+  #include <hardware/pll.h>
   #include <hardware/resets.h>
+  #include <hardware/spi.h>
   #include <hardware/uart.h>
 #endif
 #ifdef MLK_RP2040_LOWPOWER
@@ -125,21 +127,12 @@ public:
   #endif
 #endif
 
-// clk_adc must be 48MHz whatever clk_sys does: the ADC is specified for that clock only.
-// The USB PLL provides it in every profile (it is never stopped here, the sleep profile
-// only reprograms PLL_SYS), so battery readings are valid in the sleep profile too.
-// A profile that one day stops PLL_USB has to bring it back around each ADC read.
-//
-// clk_peri (UART, SPI) is pinned to that same 48MHz instead of following clk_sys. A UART
-// or SPI divisor is computed once, at begin(), from the clk_peri of that moment; if
-// clk_peri then moved with every profile change, a console UART would be at 18/48 of its
-// baud rate in the sleep profile. Pinned, no divisor ever needs redoing. It costs nothing
-// that was not already spent: PLL_USB runs in every profile regardless, for the ADC and
-// USB, and this is where the SDK's own set_sys_clock_khz() leaves clk_peri.
-inline bool rp2040_clk_peri_is_pinned() {
+inline void rp2040_set_peripheral_clock(uint32_t source, uint32_t frequency) {
   const uint32_t src = (clocks_hw->clk[clk_peri].ctrl & CLOCKS_CLK_PERI_CTRL_AUXSRC_BITS)
                        >> CLOCKS_CLK_PERI_CTRL_AUXSRC_LSB;
-  return src == CLOCKS_CLK_PERI_CTRL_AUXSRC_VALUE_CLKSRC_PLL_USB && clock_get_hz(clk_peri) == USB_CLK_HZ;
+  if (src != source || clock_get_hz(clk_peri) != frequency) {
+    clock_configure_undivided(clk_peri, 0, source, frequency);
+  }
 }
 
 // Baud rate a started UART is running at right now, 0 if it is not started. Waits for
@@ -156,10 +149,15 @@ inline uint32_t rp2040_uart_live_baud(uart_inst_t* uart, uint32_t reset_bit) {
   return (4 * clock_get_hz(clk_peri)) / div;
 }
 
+inline uint32_t rp2040_spi_live_baud(spi_inst_t* spi, uint32_t reset_bit) {
+  if ((resets_hw->reset & reset_bit) != 0 ||
+      (spi_get_hw(spi)->cr1 & SPI_SSPCR1_SSE_BITS) == 0 || !spi_get_hw(spi)->cpsr) return 0;
+  while (spi_is_busy(spi)) tight_loop_contents();
+  return spi_get_baudrate(spi);
+}
+
 inline void rp2040_fix_derived_clocks() {
-  if (!rp2040_clk_peri_is_pinned()) {
-    clock_configure(clk_peri, 0, CLOCKS_CLK_PERI_CTRL_AUXSRC_VALUE_CLKSRC_PLL_USB, USB_CLK_HZ, USB_CLK_HZ);
-  }
+  // The ADC and RTC use their own clock sources in all profiles.
   const uint32_t adc_src = (clocks_hw->clk[clk_adc].ctrl & CLOCKS_CLK_ADC_CTRL_AUXSRC_BITS)
                            >> CLOCKS_CLK_ADC_CTRL_AUXSRC_LSB;
   if (adc_src != CLOCKS_CLK_ADC_CTRL_AUXSRC_VALUE_CLKSRC_PLL_USB || clock_get_hz(clk_adc) != USB_CLK_HZ) {
@@ -171,38 +169,47 @@ inline void rp2040_fix_derived_clocks() {
 }
 
 inline bool rp2040_apply_clock_profile(uint32_t clock_mhz) {
-  // Already there: leave clk_sys alone. set_sys_clock_khz() is not a no-op even for the
-  // frequency that is already running - it first parks clk_sys on the 48MHz USB PLL while
-  // it reprograms PLL_SYS. Re-applying the sleep profile would therefore run the core at
-  // 48MHz on the 0.90V it is already sitting at, every time sleep() is called again.
-  const bool sys_ok = clock_get_hz(clk_sys) == clock_mhz * MHZ;
-  if (!sys_ok) {
-    uint vco, postdiv1, postdiv2;
-    if (!check_sys_clock_khz(clock_mhz * KHZ, &vco, &postdiv1, &postdiv2)) {
-      return false;   // requested frequency not achievable: nothing was touched
-    }
+  const uint32_t sys_hz = clock_mhz * MHZ;
+  const bool change_sys = clock_get_hz(clk_sys) != sys_hz;
+  const bool slow_sys = sys_hz < USB_CLK_HZ;
+  const uint32_t peri_hz = slow_sys ? XOSC_HZ : USB_CLK_HZ;
+  const uint32_t peri_source = slow_sys ? CLOCKS_CLK_PERI_CTRL_AUXSRC_VALUE_XOSC_CLKSRC
+                                       : CLOCKS_CLK_PERI_CTRL_AUXSRC_VALUE_CLKSRC_PLL_USB;
+
+  uint vco, postdiv1, postdiv2;
+  if (sys_hz < peri_hz ||
+      (change_sys && !check_sys_clock_khz(clock_mhz * KHZ, &vco, &postdiv1, &postdiv2))) return false;
+
+  const uint32_t old_peri_hz = clock_get_hz(clk_peri);
+  uint32_t uart0_baud = 0, uart1_baud = 0, spi0_baud = 0, spi1_baud = 0;
+  if (old_peri_hz != peri_hz) {
+    uart0_baud = rp2040_uart_live_baud(uart0, RESETS_RESET_UART0_BITS);
+    uart1_baud = rp2040_uart_live_baud(uart1, RESETS_RESET_UART1_BITS);
+    spi0_baud = rp2040_spi_live_baud(spi0, RESETS_RESET_SPI0_BITS);
+    spi1_baud = rp2040_spi_live_baud(spi1, RESETS_RESET_SPI1_BITS);
   }
 
-  // clk_peri is about to move only if it is not pinned yet. That happens once, if at all:
-  // with an F_CPU of exactly 125MHz the core does not reclock at startup and clk_peri
-  // still follows clk_sys. A UART started before then (a console begun ahead of
-  // board.begin()) has its baud rate carried across the change.
-  uint32_t baud0 = 0, baud1 = 0;
-  const uint32_t peri_hz = clock_get_hz(clk_peri);
-  if (!rp2040_clk_peri_is_pinned()) {
-    baud0 = rp2040_uart_live_baud(uart0, RESETS_RESET_UART0_BITS);
-    baud1 = rp2040_uart_live_baud(uart1, RESETS_RESET_UART1_BITS);
+  // Keep clk_peri <= clk_sys for PL022, including during the switch through 48 MHz.
+  // See the RP2040 datasheet, section 4.4.3.4 (clock ratios).
+  if (old_peri_hz >= peri_hz) rp2040_set_peripheral_clock(peri_source, peri_hz);
+  if (change_sys && slow_sys) {
+    // The SDK helper ends by setting clk_peri to 48 MHz. Keep the crystal as
+    // the peripheral source and preserve clk_ref while changing PLL_SYS.
+    clock_configure_undivided(clk_sys, CLOCKS_CLK_SYS_CTRL_SRC_VALUE_CLKSRC_CLK_SYS_AUX,
+                             CLOCKS_CLK_SYS_CTRL_AUXSRC_VALUE_CLKSRC_PLL_USB, USB_CLK_HZ);
+    pll_init(pll_sys, PLL_SYS_REFDIV, vco, postdiv1, postdiv2);
+    clock_configure_undivided(clk_sys, CLOCKS_CLK_SYS_CTRL_SRC_VALUE_CLKSRC_CLK_SYS_AUX,
+                             CLOCKS_CLK_SYS_CTRL_AUXSRC_VALUE_CLKSRC_PLL_SYS, sys_hz);
+  } else if (change_sys) {
+    set_sys_clock_pll(vco, postdiv1, postdiv2);
   }
 
-  if (!sys_ok) {
-    set_sys_clock_khz(clock_mhz * KHZ, false);
-  }
+  rp2040_set_peripheral_clock(peri_source, peri_hz);
   rp2040_fix_derived_clocks();
-
-  if (clock_get_hz(clk_peri) != peri_hz) {
-    if (baud0) uart_set_baudrate(uart0, baud0);
-    if (baud1) uart_set_baudrate(uart1, baud1);
-  }
+  if (uart0_baud) uart_set_baudrate(uart0, uart0_baud);
+  if (uart1_baud) uart_set_baudrate(uart1, uart1_baud);
+  if (spi0_baud) spi_set_baudrate(spi0, spi0_baud);
+  if (spi1_baud) spi_set_baudrate(spi1, spi1_baud);
   return true;
 }
 
@@ -215,6 +222,7 @@ inline bool rp2040_apply_clock_profile(uint32_t clock_mhz) {
 
 inline bool rp2040_in_sleep_profile() {
   return clock_get_hz(clk_sys) == RP2040_SLEEP_CLOCK_MHZ * MHZ
+      && clock_get_hz(clk_peri) == XOSC_HZ
       && vreg_get_voltage() == VREG_VOLTAGE_0_90;
 }
 

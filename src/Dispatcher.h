@@ -234,6 +234,8 @@ public:
   void begin();
   void loop();
 
+  bool isTransmitting() const { return outbound != nullptr; }
+
   Packet* obtainNewPacket();
   void releasePacket(Packet* packet);
   void sendPacket(Packet* packet, uint8_t priority, uint32_t delay_millis=0);
