@@ -1846,6 +1846,102 @@ mesh::Packet *MyMesh::createSelfAdvert() {
   return createAdvert(self_id, app_data, app_data_len);
 }
 
+// ---- RX power saving (duty-cycled receive) ----
+//
+// The setting lives in its own small file so the NodePrefs formats stay as they are.
+// No file means the user never touched it: the build default (RXPS_DEFAULT_ENABLED,
+// MLK_RP2040_LOWPOWER) is then applied by the radio driver for whatever SF/BW is set.
+// The first `set rxps ...` - `off` included - creates the file and takes over for good.
+
+#define RXPS_PREFS_FILE     "/rxps"
+#define RXPS_PREFS_MAGIC    0x52   // 'R'
+#define RXPS_PREFS_VERSION  1
+#define RXPS_PREFS_SIZE     13     // magic, version, enabled, level, preamble, rx_us, sleep_us
+
+// The radio as an RXPS control, or NULL for a driver that has none (ESP-NOW).
+static RxPowerSavingControl* rxPowerSavingControlOf(RxPowerSavingControl* control) { return control; }
+static RxPowerSavingControl* rxPowerSavingControlOf(...) { return NULL; }
+
+void MyMesh::loadRxPowerSaving() {
+  _rx_ps = RxPowerSavingConfig();
+  _rx_ps.enabled = RX_POWERSAVING_BUILD_DEFAULT;   // what `get rxps` reports until a choice is saved
+  _rx_ps_user_set = false;
+
+  if (!_fs->exists(RXPS_PREFS_FILE)) return;
+#if defined(RP2040_PLATFORM)
+  File file = _fs->open(RXPS_PREFS_FILE, "r");
+#else
+  File file = _fs->open(RXPS_PREFS_FILE);
+#endif
+  if (!file) return;
+
+  uint8_t buf[RXPS_PREFS_SIZE];
+  bool ok = file.read(buf, sizeof(buf)) == (int)sizeof(buf) &&
+            buf[0] == RXPS_PREFS_MAGIC && buf[1] == RXPS_PREFS_VERSION;
+  file.close();
+  if (!ok) return;   // unreadable: behave as if nothing had been saved
+
+  _rx_ps.enabled = buf[2];
+  _rx_ps.level = buf[3];
+  _rx_ps.preamble = buf[4];
+  memcpy(&_rx_ps.rx_us, &buf[5], 4);
+  memcpy(&_rx_ps.sleep_us, &buf[9], 4);
+  _rx_ps_user_set = true;
+
+  // The radio keeps the choice and fits it to the SF/BW of every setParams() from here on.
+  RxPowerSavingControl* control = rxPowerSavingControlOf(&radio_driver);
+  if (control) control->setRxPowerSavingConfig(_rx_ps);
+}
+
+bool MyMesh::saveRxPowerSaving() {
+  uint8_t buf[RXPS_PREFS_SIZE];
+  buf[0] = RXPS_PREFS_MAGIC;
+  buf[1] = RXPS_PREFS_VERSION;
+  buf[2] = _rx_ps.enabled;
+  buf[3] = _rx_ps.level;
+  buf[4] = _rx_ps.preamble;
+  memcpy(&buf[5], &_rx_ps.rx_us, 4);
+  memcpy(&buf[9], &_rx_ps.sleep_us, 4);
+
+#if defined(NRF52_PLATFORM) || defined(STM32_PLATFORM)
+  _fs->remove(RXPS_PREFS_FILE);
+  File file = _fs->open(RXPS_PREFS_FILE, FILE_O_WRITE);
+#elif defined(RP2040_PLATFORM)
+  File file = _fs->open(RXPS_PREFS_FILE, "w");
+#else
+  File file = _fs->open(RXPS_PREFS_FILE, "w", true);
+#endif
+  if (!file) return false;
+  bool ok = file.write(buf, sizeof(buf)) == sizeof(buf);
+  file.close();
+  return ok;
+}
+
+// `get rxps` / `set rxps ...`. The geometry is a function of the SF/BW the radio runs
+// right now, which under `tempradio` is not the one in _prefs: ask the radio.
+void MyMesh::handleRxPowerSavingCommand(const char* command, char* reply, size_t reply_size) {
+  RxPowerSavingControl* control = rxPowerSavingControlOf(&radio_driver);
+  uint8_t sf = _prefs.sf;
+  float bw = _prefs.bw;
+  if (control) control->getRxPowerSavingRadioParams(&sf, &bw);
+
+  if (strcmp(command, "get rxps") == 0) {
+    // Report the periods as fitted to this SF/BW, but the user's on/off as chosen: a level
+    // that cannot duty-cycle here shows as desired=on, effective=continuous.
+    RxPowerSavingConfig cfg = _rx_ps;
+    normalizeRxPowerSavingConfig(&cfg, sf, bw, rxPowerSavingCaptureCost(control),
+                                 rxPowerSavingTransition(control));
+    cfg.enabled = _rx_ps.enabled;
+    RXPowerSavingCLI::get(&cfg, control, sf, bw, reply, reply_size);
+  } else if (RXPowerSavingCLI::set(command + 9, sf, bw, &_rx_ps, control, reply, reply_size)) {
+    _rx_ps_user_set = true;   // from now on the build default no longer applies
+    if (control) control->setRxPowerSavingConfig(_rx_ps);
+    if (!saveRxPowerSaving()) {
+      snprintf(reply, reply_size, "ERROR: applied, but not saved");
+    }
+  }
+}
+
 File MyMesh::openAppend(const char *fname) {
 #if defined(NRF52_PLATFORM) || defined(STM32_PLATFORM)
   return _fs->open(fname, FILE_O_WRITE);
@@ -2593,6 +2689,7 @@ void MyMesh::begin(FILESYSTEM *fs) {
   }
 #endif
 
+  loadRxPowerSaving();   // a saved choice is handed to the radio, which fits it in setParams()
   radio_driver.setParams(_prefs.freq, _prefs.bw, _prefs.sf, _prefs.cr);
   radio_driver.setTxPower(_prefs.tx_power_dbm);
 
@@ -2906,6 +3003,11 @@ void MyMesh::handleCommand(uint32_t sender_timestamp, char *command, char *reply
     return;
   }
 
+  // RXPS first: the other stack branches append their commands at the tail of
+  // this chain, and two branches adding at the same spot conflict when merged.
+  if (strcmp(command, "get rxps") == 0 || strncmp(command, "set rxps ", 9) == 0) {
+    handleRxPowerSavingCommand(command, reply, CLI_REPLY_SIZE - prefix_len);
+  } else
   // handle ACL related commands
   if (memcmp(command, "setperm ", 8) == 0) {   // format:  setperm {pubkey-hex} {permissions-int8}
     char* hex = &command[8];
