@@ -116,6 +116,7 @@ static Adafruit_INA3221 INA3221;
 #endif
 #include <Adafruit_INA219.h>
 static Adafruit_INA219 INA219(TELEM_INA219_ADDRESS);
+static bool ina219_present = false;   // set once begin() succeeded (device ACKed on the bus)
 #endif
 
 #if ENV_INCLUDE_INA260
@@ -333,14 +334,49 @@ static void query_ina3221(uint8_t ch, uint8_t sub_ch, CayenneLPP& lpp) {
 static Adafruit_INA219 INA219_ALT((TELEM_INA219_ADDRESS == 0x40) ? 0x41 : 0x40);
 static Adafruit_INA219* active_ina219 = &INA219;
 
+// begin() leaves the INA219 converting continuously: about 0.7mA (1mA max) for a sensor that
+// is read every few minutes at most. Keep it powered down between reads instead (6uA): wake
+// it, wait for one fresh bus+shunt conversion (2 x 532us at the 12-bit setting begin()
+// selects), read, power it down again. -D TELEM_INA219_POWER_SAVE=0 keeps it converting.
+#ifndef TELEM_INA219_POWER_SAVE
+  #define TELEM_INA219_POWER_SAVE 1
+#endif
+#define INA219_WAKE_CONVERSION_MS 2
+
+static void ina219_wake() {
+#if TELEM_INA219_POWER_SAVE
+  active_ina219->powerSave(false);
+  delay(INA219_WAKE_CONVERSION_MS);
+#endif
+}
+static void ina219_power_down() {
+#if TELEM_INA219_POWER_SAVE
+  active_ina219->powerSave(true);
+#endif
+}
+
 static uint8_t init_ina219(TwoWire* wire, uint8_t addr) {
   active_ina219 = (addr == TELEM_INA219_ADDRESS) ? &INA219 : &INA219_ALT;
-  return active_ina219->begin(wire) ? 1 : 0;
+  ina219_present = active_ina219->begin(wire);
+  if (ina219_present) ina219_power_down();
+  return ina219_present ? 1 : 0;
+}
+bool env_ina219_battery_mv(uint16_t& mv) {
+  if (!ina219_present) return false;
+  // Bus voltage is measured on the load side of the shunt; add the drop to get the battery side.
+  ina219_wake();
+  float v = active_ina219->getBusVoltage_V() + active_ina219->getShuntVoltage_mV() / 1000.0f;
+  ina219_power_down();
+  if (v < 1.0f || v > 32.0f) return false;   // implausible reading (bus glitch / unplugged)
+  mv = (uint16_t)(v * 1000.0f + 0.5f);
+  return true;
 }
 static void query_ina219(uint8_t ch, uint8_t, CayenneLPP& lpp) {
+  ina219_wake();
   lpp.addVoltage(ch, active_ina219->getBusVoltage_V());
   lpp.addCurrent(ch, active_ina219->getCurrent_mA() / 1000.0f);
   lpp.addPower(ch, active_ina219->getPower_mW() / 1000.0f);
+  ina219_power_down();
 }
 #endif
 

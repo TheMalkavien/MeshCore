@@ -59,6 +59,9 @@ public:
   virtual void onBootComplete() { /* no op */ }
   virtual uint32_t getIRQGpio() { return -1; } // not supported. Returns DIO1 (SX1262) and DIO0 (SX127x)
   virtual void sleep(uint32_t secs)  { /* no op */ }
+  // True when sleep() does not block but parks the board in a low-power profile (USB
+  // detached, clock and core voltage lowered) while the radio keeps receiving.
+  virtual bool hasIdleSleepProfile() const { return false; }
   virtual uint32_t getGpio() { return 0; }
   virtual void setGpio(uint32_t values) {}
   virtual uint8_t getStartupReason() const = 0;

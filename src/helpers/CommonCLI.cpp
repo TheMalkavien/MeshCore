@@ -422,6 +422,14 @@ void CommonCLI::handleCommand(uint32_t sender_timestamp, char* command, char* re
       strcpy(reply, "on - After 2 minutes");
 #elif defined(WITH_BRIDGE)
       strcpy(reply, "Bridge not supported");
+#elif defined(RP2040_PLATFORM)
+      if (_board->hasIdleSleepProfile()) {   // only boards whose sleep() does something
+        _prefs->powersaving_enabled = 1;
+        savePrefs();
+        strcpy(reply, "on - USB off after 1 min if USB is idle");
+      } else {
+        strcpy(reply, "Board not supported");
+      }
 #else
       strcpy(reply, "Board not supported");
 #endif

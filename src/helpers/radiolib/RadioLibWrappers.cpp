@@ -129,6 +129,10 @@ void RadioLibWrapper::triggerNoiseFloorCalibrate(int threshold) {
   startFloorBatch();
 }
 
+bool RadioLibWrapper::isNoiseFloorSampling() const {
+  return _num_floor_samples < NUM_NOISE_FLOOR_SAMPLES;
+}
+
 void RadioLibWrapper::doResetAGC() {
   _radio->sleep();  // warm sleep to reset analog frontend
 }
