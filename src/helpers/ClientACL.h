@@ -61,6 +61,11 @@ public:
   void save(FILESYSTEM* _fs, bool (*filter)(ClientInfo*)=NULL);
   bool clear();
 
+  // Anti-replay floors, kept in their own small file so the ACL file format never
+  // changes. See ClientACL.cpp.
+  bool saveReplayFloor(FILESYSTEM* _fs, const ClientInfo* client, uint32_t timestamp);
+  void loadReplayFloors(FILESYSTEM* _fs);
+
   ClientInfo* getClient(const uint8_t* pubkey, int key_len);
   ClientInfo* putClient(const mesh::Identity& id, uint8_t init_perms, bool shared_login=false);  // returns NULL if table is full and all entries are admins (or saved, if shared_login)
   bool applyPermissions(const mesh::LocalIdentity& self_id, const uint8_t* pubkey, int key_len, uint8_t perms);

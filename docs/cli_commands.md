@@ -88,6 +88,43 @@ This document provides an overview of CLI commands that can be sent to MeshCore 
 **Usage:**
 - `start ota`
 
+**Note:** On boards that implement mesh OTA (RP2040 variants, ESP32 built with `-D MESH_LORA_OTA`, and nRF52840 built with `-D MESH_LORA_OTA` plus `boards/nrf52840_s140_v6_lora_ota.ld`), this arms an OTA session that then accepts the `ota ...` transfer commands below, over LoRa or over a serial/companion link.
+
+**Note:** On ESP32 the default is unchanged: `start ota` spawns a WiFi access point with an ElegantOTA web portal. Build with `-D MESH_LORA_OTA` to make it arm a mesh OTA session instead; that build drops the WiFi/AsyncWebServer stack, saving roughly 500KB flash and 24KB RAM, and the `ota ...` commands and the binary `0x70` request become available. Without the flag an ESP32 answers `Err - OTA unsupported` to them.
+
+---
+
+### Transfer a firmware image to an armed OTA session
+**Usage:**
+- `ota begin <size> <md5> [<ack_every>]`
+- `ota write [<offset>] <hex>`
+- `ota status`
+- `ota end`
+- `ota abort`
+- `ota help`
+- `ota dryrun`  *(nRF52 only)*
+
+**Parameters:**
+- `size`: Number of bytes that will be sent, in decimal (the size of the gzip stream when one is sent)
+- `md5`: MD5 of those bytes, 32 hex characters (mandatory: without it the reply is `Err - MD5 required`)
+- `ack_every`: Optional, 1-64 (default 1): reply `OK` to one in-order `ota write` out of this many
+- `offset`: Optional byte offset of the chunk, in decimal; without it the chunk is taken as the next in-order one
+- `hex`: The chunk, hex encoded (at most 160 bytes once decoded)
+
+**Note:** The complete protocol (binary transport, reply fields, repair, timeouts, compatibility rules) is described in [ota_protocol.md](ota_protocol.md).
+
+**Note:** While a session is open, the transfer commands of any admin other than the one that opened it are answered `Err - OTA busy`; `ota status` stays readable by every admin.
+
+**Note:** `ota status` reports `<received>/<expected>` plus the current flush block size, and advertises the target's capabilities: `gz=` tells the sender whether a gzip-compressed image is accepted, `nack=miss` that the target reports holes in the current block so only the missing chunks are resent.
+
+**Note:** On nRF52840 the image is parked compressed in a staging area and copied over the app region at the next boot, so a few things differ: a gzip image is mandatory (the target advertises `gz=1` and rejects a raw stream), `ota end` takes several seconds because it decompresses the whole image to verify it before arming the update, and `ota dryrun` repeats that verification on demand without writing anything. If `end`'s reply is lost, repeating it returns the same answer rather than an error. `start ota` on those builds arms a mesh session instead of advertising BLE DFU; BLE DFU stays reachable through the bootloader, which is also the recovery path if an apply is interrupted by a power cut.
+
+**Note:** `ota write` accepts chunks out of order when an explicit offset is given. Intermediate chunks are not acknowledged individually; the block checkpoints in `ota status` gate the transfer.
+
+**Note:** Over the mesh, the same protocol is available as a binary request (`0x70`) which avoids the hex encoding overhead. Admin permission is required.
+
+**Note:** Boards without OTA support reply `Err - OTA unsupported` rather than staying silent.
+
 ---
 
 ### Erase/Factory Reset
@@ -359,14 +396,15 @@ Refer to the node's manual for the correct setting to use.
 
 #### Change the radio parameters for a set duration
 **Usage:** 
-- `tempradio <freq>,<bw>,<sf>,<cr>,<timeout_mins>`
+- `tempradio <freq>,<bw>,<sf>,<cr>,<timeout_mins>[,ota]`
 
 **Parameters:**
 - `freq`: Frequency in MHz (300-2500)
 - `bw`: Bandwidth in kHz (7.8-500)
 - `sf`: Spreading factor (5-12)
 - `cr`: Coding rate (5-8)
-- `timeout_mins`: Duration in minutes (must be > 0)
+- `timeout_mins`: Duration in minutes (must be > 0; values above 1440 are clamped to 1440)
+- `ota`: Optional literal. Marks the preset as set up for a firmware update: on a repeater it is dropped as soon as no OTA traffic has arrived for 2 minutes, instead of lasting the whole timeout. Firmware that does not know the field ignores it.
 
 **Notes:** These settings control the setup of the radio parameters.
 Refer to the node's manual for the correct settings to use.

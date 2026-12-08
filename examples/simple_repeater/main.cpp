@@ -78,6 +78,11 @@ void setup() {
 
   if (!radio_init()) {
     MESH_DEBUG_PRINTLN("Radio init failed!");
+#if defined(ESP_PLATFORM) && defined(MESH_LORA_OTA)
+    // An image that just came in over the mesh and cannot start its radio goes
+    // back to the previous one instead of halting (returns if it is not such an image).
+    ESP32OTARollback::radioInitFailed();
+#endif
     halt();
   }
 

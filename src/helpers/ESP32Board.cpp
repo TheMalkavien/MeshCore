@@ -7,7 +7,16 @@
 RTC_NOINIT_ATTR uint32_t _rtc_backup_time;
 RTC_NOINIT_ATTR uint32_t _rtc_backup_magic;
 
-#if defined(ADMIN_PASSWORD) && !defined(DISABLE_WIFI_OTA)   // Repeater or Room Server only
+// 'start ota' keeps its stock ESP32 behavior: it spawns the WiFi AP + ElegantOTA
+// web portal. Build with -D MESH_LORA_OTA to arm a mesh OTA session over LoRa
+// instead (same protocol as the RP2040 targets — see helpers/ESP32OTA.cpp); that
+// build drops the WiFi/AsyncWebServer stack, worth ~520KB flash and ~24KB RAM.
+#if defined(MESH_LORA_OTA)
+bool ESP32Board::startOTAUpdate(const char* id, char reply[]) {
+  return ota.startSession(id, reply);
+}
+
+#elif defined(ADMIN_PASSWORD) && !defined(DISABLE_WIFI_OTA)   // Repeater or Room Server only
 #include <WiFi.h>
 #include <AsyncTCP.h>
 #include <ESPAsyncWebServer.h>
@@ -54,6 +63,17 @@ void ESP32Board::powerOff() {
 }
 
 void ESP32Board::enterDeepSleep(uint32_t secs) {
+#ifdef MESH_LORA_OTA
+  // Waking from deep sleep is a reset, and a reset is how an unconfirmed image
+  // gets rolled back (or, on the bootloader's deep-sleep fast path, how its
+  // countdown would restart for ever). So a timed deep sleep is refused until
+  // the image is resolved; the caller simply comes back later, as it does when
+  // light sleep is inhibited.
+  if (!ESP32OTARollback::beforeDeepSleep(secs)) {
+    delay(1);
+    return;
+  }
+#endif
   // Power off the display if any
 #ifdef DISPLAY_CLASS
   display.turnOff();
