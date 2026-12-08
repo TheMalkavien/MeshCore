@@ -76,6 +76,41 @@
 #define PING_MAX_COUNT               100   // max pings accepted by a single 'ping' command
 #define PING_INTERVAL_MILLIS         1700   // pacing gap between consecutive pings (>= CLI_REPLY_DELAY_MILLIS so remote replies keep their order)
 
+/* --------------------- Conditional flood retry ------------------------ */
+
+#ifndef ENABLE_FLOOD_CONDITIONAL_RETRY
+  #define ENABLE_FLOOD_CONDITIONAL_RETRY 1
+#endif
+#ifndef FLOOD_RETRY_MAX_RETRANSMITS
+  #define FLOOD_RETRY_MAX_RETRANSMITS 3
+#endif
+#ifndef FLOOD_RETRY_CONFIRM_WINDOW_MS
+  #define FLOOD_RETRY_CONFIRM_WINDOW_MS 2500
+#endif
+#ifndef FLOOD_RETRY_GAP_MIN_MS
+  #define FLOOD_RETRY_GAP_MIN_MS 350
+#endif
+#ifndef FLOOD_RETRY_GAP_MAX_MS
+  #define FLOOD_RETRY_GAP_MAX_MS 1200
+#endif
+#ifndef FLOOD_RETRY_AIRTIME_FACTOR
+  #define FLOOD_RETRY_AIRTIME_FACTOR 8
+#endif
+// How long a tracked flood may sit in the TX queue (duty cycle, busy channel)
+// before the slot is given up. The confirm window only starts once it is sent.
+#ifndef FLOOD_RETRY_QUEUE_TIMEOUT_MS
+  #define FLOOD_RETRY_QUEUE_TIMEOUT_MS 30000
+#endif
+// After this many floods in a row that nobody was heard relaying, assume there
+// is no repeater downstream (edge of the mesh) and stop retransmitting. Floods
+// are still tracked, so the first relay heard switches retries back on.
+#ifndef FLOOD_RETRY_LEAF_STREAK
+  #define FLOOD_RETRY_LEAF_STREAK 4
+#endif
+
+#define OTHER_PREFS_VERSION  1
+#define OTHER_PREFS_FILE     "/other_prefs"
+
 void MyMesh::putNeighbour(const mesh::Identity &id, uint32_t timestamp, float snr) {
 #if MAX_NEIGHBOURS // check if neighbours enabled
   // find existing neighbour, else use least recently updated
@@ -104,7 +139,8 @@ void MyMesh::putNeighbour(const mesh::Identity &id, uint32_t timestamp, float sn
 }
 
 // Nearest scheduled wake for a low-power idle: the deadline of an in-progress ping
-// session. Returns 0 when nothing is pending.
+// session, and the earliest deadline among the active flood-retry slots.
+// Returns 0 when nothing is pending.
 uint32_t MyMesh::nextAppWake(uint32_t now) const {
   uint32_t best = 0;
   (void)now;
@@ -113,6 +149,14 @@ uint32_t MyMesh::nextAppWake(uint32_t now) const {
     best = pending_ping.active ? pending_ping.expiry_at : pending_ping.next_at;
     if (best == 0) best = 1;   // 0 is this hook's "nothing pending", and a deadline can land on it
   }
+#if ENABLE_FLOOD_CONDITIONAL_RETRY == 1
+  for (int i = 0; i < (int)(sizeof(_flood_retry) / sizeof(_flood_retry[0])); i++) {
+    if (!_flood_retry[i].active) continue;
+    uint32_t t = _flood_retry[i].next_retry_at;
+    if (t == 0) t = 1;   // 0 means "nothing pending" to the caller
+    if (best == 0 || (int32_t)(t - best) < 0) best = t;
+  }
+#endif
 
   return best;
 }
@@ -413,6 +457,284 @@ void MyMesh::endPingSession() {
   pending_ping.reply_remote = false;
   pending_ping.next_pending = false;
   pending_ping.cli_prefix[0] = 0;
+}
+
+void MyMesh::loadOtherPrefs() {
+  // Always start from compile-time defaults so missing fields fall back gracefully.
+  _other_prefs.flood_max_retries = FLOOD_RETRY_MAX_RETRANSMITS;
+  _other_prefs.flood_timeout_ms  = FLOOD_RETRY_CONFIRM_WINDOW_MS;
+
+  if (!_fs || !_fs->exists(OTHER_PREFS_FILE)) return;
+
+#if defined(RP2040_PLATFORM)
+  File f = _fs->open(OTHER_PREFS_FILE, "r");
+#else
+  File f = _fs->open(OTHER_PREFS_FILE);
+#endif
+  if (!f) return;
+
+  uint8_t ver = 0;
+  if (f.read(&ver, 1) != 1 || ver != OTHER_PREFS_VERSION) { f.close(); return; }
+
+  f.read(&_other_prefs.flood_max_retries, sizeof(_other_prefs.flood_max_retries));
+  f.read((uint8_t*)&_other_prefs.flood_timeout_ms, sizeof(_other_prefs.flood_timeout_ms));
+  f.close();
+
+  // Sanitize to prevent out-of-range values from a corrupted file.
+  _other_prefs.flood_max_retries = constrain((int)_other_prefs.flood_max_retries, 0, 10);
+  _other_prefs.flood_timeout_ms  = (uint16_t)constrain((int)_other_prefs.flood_timeout_ms, 500, 10000);
+}
+
+void MyMesh::saveOtherPrefs() {
+  if (!_fs) return;
+
+#if defined(NRF52_PLATFORM) || defined(STM32_PLATFORM)
+  _fs->remove(OTHER_PREFS_FILE);
+  File f = _fs->open(OTHER_PREFS_FILE, FILE_O_WRITE);
+#elif defined(RP2040_PLATFORM)
+  File f = _fs->open(OTHER_PREFS_FILE, "w");
+#else
+  File f = _fs->open(OTHER_PREFS_FILE, "w", true);
+#endif
+  if (!f) return;
+
+  uint8_t ver = OTHER_PREFS_VERSION;
+  f.write(&ver, 1);
+  f.write(&_other_prefs.flood_max_retries, sizeof(_other_prefs.flood_max_retries));
+  f.write((uint8_t*)&_other_prefs.flood_timeout_ms, sizeof(_other_prefs.flood_timeout_ms));
+  f.close();
+}
+
+void MyMesh::clearFloodRetryState() {
+  memset(_flood_retry, 0, sizeof(_flood_retry));
+  _flood_retry_tracked = 0;
+  _flood_retry_confirmed = 0;
+  _flood_retry_failed = 0;
+  _flood_retry_retransmits = 0;
+  _flood_retry_fail_streak = 0;
+}
+
+// True once enough floods in a row went unconfirmed: nobody downstream relays
+// what we send, so retransmitting it only burns airtime.
+bool MyMesh::floodRetryIsLeaf() const {
+#if ENABLE_FLOOD_CONDITIONAL_RETRY == 1
+  return _flood_retry_fail_streak >= FLOOD_RETRY_LEAF_STREAK;
+#else
+  return false;
+#endif
+}
+
+void MyMesh::onFloodQueued(const mesh::Packet* packet, uint8_t priority, uint32_t delay_ms) {
+#if ENABLE_FLOOD_CONDITIONAL_RETRY == 1
+  // Track floods WE ORIGINATE (not just forwards) so that if no repeater is heard
+  // relaying them within the confirm window, we retransmit up to flood_max_retries times.
+  // (Adverts and PATH packets are excluded in trackFloodForward(), for forwards too.)
+  // Synthesise a DispatcherAction that trackFloodForward() expects:
+  //   bits[31:24] = priority + 1   (slot.priority = (action>>24)-1)
+  //   bits[23:0]  = initial delay  (base_delay for next_retry_at calculation)
+  mesh::DispatcherAction action = ACTION_RETRANSMIT_DELAYED(priority, delay_ms);
+  trackFloodForward(packet, action);
+#else
+  (void)packet; (void)priority; (void)delay_ms;
+#endif
+}
+
+void MyMesh::trackFloodForward(const mesh::Packet* pkt, mesh::DispatcherAction action) {
+#if ENABLE_FLOOD_CONDITIONAL_RETRY == 1
+  if (_other_prefs.flood_max_retries == 0) return;   // switched off at runtime
+
+  // Adverts and PATH packets are never retried, whether we originate or forward
+  // them: adverts are periodic, PATH packets are low-priority helpers.
+  uint8_t type = pkt->getPayloadType();
+  if (type == PAYLOAD_TYPE_ADVERT || type == PAYLOAD_TYPE_PATH) return;
+
+  const int n_slots = (int)(sizeof(_flood_retry) / sizeof(_flood_retry[0]));
+  uint8_t hash[MAX_HASH_SIZE];
+  pkt->calculatePacketHash(hash);
+
+  int use_idx = -1;
+  for (int i = 0; i < n_slots; i++) {
+    if (_flood_retry[i].active && memcmp(_flood_retry[i].hash, hash, MAX_HASH_SIZE) == 0) {
+      use_idx = i;
+      break;
+    }
+    if (!_flood_retry[i].active && use_idx < 0) {
+      use_idx = i;
+    }
+  }
+  if (use_idx < 0) {
+    // No free slot; replace the oldest. Ages are compared as elapsed time, which
+    // stays correct across a millis() rollover. The evicted flood is resolved
+    // neither way: it stays in 'trk' but counts as neither ok nor fail.
+    unsigned long now = millis();
+    use_idx = 0;
+    for (int i = 1; i < n_slots; i++) {
+      if ((unsigned long)(now - _flood_retry[i].created_at) > (unsigned long)(now - _flood_retry[use_idx].created_at)) {
+        use_idx = i;
+      }
+    }
+  }
+
+  auto& slot = _flood_retry[use_idx];
+  slot.raw_len = pkt->writeTo(slot.raw);
+  if (slot.raw_len == 0) {
+    slot.active = 0;
+    return;
+  }
+
+  memcpy(slot.hash, hash, MAX_HASH_SIZE);
+  slot.active = 1;
+  slot.on_air = 0;
+  slot.retries_sent = 0;
+  slot.priority = (action >> 24) - 1;
+  slot.created_at = millis();
+  // Where our own copy sits in the path. A copy heard later counts as a relay of
+  // OUR transmission only if it carries more hops than this one - see markFloodHeard().
+  slot.own_hops = pkt->getPathHashCount();
+  slot.hash_size = pkt->getPathHashSize();
+
+  uint32_t base_delay = action & 0xFFFFFF;
+  uint32_t est_airtime = _radio->getEstAirtimeFor(pkt->getRawLength());
+  uint32_t wait_ms = est_airtime * (uint32_t)FLOOD_RETRY_AIRTIME_FACTOR;
+  if (wait_ms < (uint32_t)_other_prefs.flood_timeout_ms) {
+    wait_ms = (uint32_t)_other_prefs.flood_timeout_ms;
+  }
+  slot.wait_ms = wait_ms;
+  // The confirm window starts when the packet has actually been transmitted
+  // (markFloodSent). Until then this is only a bound on the time spent queued.
+  slot.next_retry_at = futureMillis(base_delay + FLOOD_RETRY_QUEUE_TIMEOUT_MS);
+
+  _flood_retry_tracked++;
+#else
+  (void)pkt;
+  (void)action;
+#endif
+}
+
+// Called when a packet has left the radio. Starts (or restarts, after a retry)
+// the confirm window of the matching slot from the real end of transmission, so
+// a packet held back by the duty cycle or a busy channel is not retried while
+// its first copy is still waiting in the queue.
+void MyMesh::markFloodSent(const mesh::Packet* pkt) {
+#if ENABLE_FLOOD_CONDITIONAL_RETRY == 1
+  if (!pkt->isRouteFlood()) return;
+
+  FloodRetryEntry* waiting = NULL;
+  for (auto& slot : _flood_retry) {
+    if (slot.active && !slot.on_air) { waiting = &slot; break; }
+  }
+  if (waiting == NULL) return;   // nothing queued: skip the hash
+
+  uint8_t hash[MAX_HASH_SIZE];
+  pkt->calculatePacketHash(hash);
+  for (auto& slot : _flood_retry) {
+    if (!slot.active || slot.on_air || memcmp(slot.hash, hash, MAX_HASH_SIZE) != 0) continue;
+    slot.on_air = 1;
+    slot.next_retry_at = futureMillis(slot.wait_ms);
+    break;
+  }
+#else
+  (void)pkt;
+#endif
+}
+
+void MyMesh::markFloodHeard(const mesh::Packet* pkt) {
+#if ENABLE_FLOOD_CONDITIONAL_RETRY == 1
+  bool any = false;
+  for (auto& slot : _flood_retry) {
+    if (slot.active) { any = true; break; }
+  }
+  if (!any) return;   // skip the hash
+
+  uint8_t hash[MAX_HASH_SIZE];
+  pkt->calculatePacketHash(hash);
+
+  for (int i = 0; i < (int)(sizeof(_flood_retry) / sizeof(_flood_retry[0])); i++) {
+    auto& slot = _flood_retry[i];
+    if (!slot.active || memcmp(slot.hash, hash, MAX_HASH_SIZE) != 0) {
+      continue;
+    }
+
+    // A copy proves our transmission was received only if it travelled THROUGH
+    // us: it has more hops than the copy we sent, and the hop at our position is
+    // ours. A copy with as many hops or fewer came from upstream or from a
+    // sibling relay of the same flood, and says nothing about our own transmit.
+    // path_len packs the hash size in its top bits: always go through the
+    // accessors, never use it as a byte count.
+    uint8_t hops = pkt->getPathHashCount();
+    uint8_t sz = pkt->getPathHashSize();
+    bool relayed_ours = false;
+    if (hops > slot.own_hops) {
+      if (slot.own_hops == 0) {
+        relayed_ours = true;   // we originated it: any copy with a hop in it descends from ours
+      } else if (sz == slot.hash_size) {
+        relayed_ours = self_id.isHashMatch(&pkt->path[(slot.own_hops - 1) * sz], sz);
+      }
+    }
+
+    if (relayed_ours) {
+      slot.active = 0;
+      _flood_retry_confirmed++;
+      _flood_retry_fail_streak = 0;   // someone is downstream: retries are worth it again
+    }
+    break;
+  }
+#else
+  (void)pkt;
+#endif
+}
+
+void MyMesh::processFloodRetries() {
+#if ENABLE_FLOOD_CONDITIONAL_RETRY == 1
+  if (board.isOTASessionActive()) {
+    // Each retry is a transmit the node cannot receive through, landing in the
+    // middle of a firmware update stream. Drop them rather than defer: a flood
+    // retried minutes later, after the transfer, is no use to anyone.
+    for (auto& slot : _flood_retry) slot.active = 0;
+    return;
+  }
+  for (int i = 0; i < (int)(sizeof(_flood_retry) / sizeof(_flood_retry[0])); i++) {
+    auto& slot = _flood_retry[i];
+    if (!slot.active || !millisHasNowPassed(slot.next_retry_at)) {
+      continue;
+    }
+
+    if (!slot.on_air) {
+      // Still not transmitted after FLOOD_RETRY_QUEUE_TIMEOUT_MS: the channel is
+      // saturated or the packet was dropped. Adding copies would make it worse.
+      // Not a link failure, so it is not counted as one.
+      slot.active = 0;
+      continue;
+    }
+
+    // The confirm window closed without hearing a relay of our copy.
+    if (slot.retries_sent >= _other_prefs.flood_max_retries || floodRetryIsLeaf()) {
+      slot.active = 0;
+      _flood_retry_failed++;
+      if (_flood_retry_fail_streak < 0xFF) _flood_retry_fail_streak++;
+      continue;
+    }
+
+    mesh::Packet* retry = obtainNewPacket();
+    if (retry && retry->readFrom(slot.raw, slot.raw_len)) {
+      uint32_t gap = FLOOD_RETRY_GAP_MIN_MS;
+      if (FLOOD_RETRY_GAP_MAX_MS > FLOOD_RETRY_GAP_MIN_MS) {
+        gap = getRNG()->nextInt(FLOOD_RETRY_GAP_MIN_MS, FLOOD_RETRY_GAP_MAX_MS + 1);
+      }
+      sendPacket(retry, slot.priority, gap);
+      slot.retries_sent++;
+      _flood_retry_retransmits++;
+      // Back to "queued": the next window starts when this copy is on the air.
+      slot.on_air = 0;
+      slot.next_retry_at = futureMillis(gap + FLOOD_RETRY_QUEUE_TIMEOUT_MS);
+    } else {
+      // Packet pool exhausted (or the stored frame no longer parses): the node
+      // is overloaded, give this flood up rather than spin on it.
+      if (retry) releasePacket(retry);
+      slot.active = 0;
+    }
+  }
+#endif
 }
 
 uint8_t MyMesh::handleLoginReq(const mesh::Identity& sender, const uint8_t* secret, uint32_t sender_timestamp, const uint8_t* data, bool is_flood) {
@@ -958,6 +1280,7 @@ void MyMesh::logRx(mesh::Packet *pkt, int len, float score) {
 }
 
 void MyMesh::logTx(mesh::Packet *pkt, int len) {
+  markFloodSent(pkt);
 #ifdef WITH_BRIDGE
   if (_prefs.bridge_pkt_src == 0) {
     bridge.sendPacket(pkt);
@@ -1020,7 +1343,19 @@ mesh::DispatcherAction MyMesh::onRecvPacket(mesh::Packet* pkt) {
   } else {
     recv_pkt_region = NULL;
   }
-  return Mesh::onRecvPacket(pkt);
+  mesh::DispatcherAction action = Mesh::onRecvPacket(pkt);
+
+#if ENABLE_FLOOD_CONDITIONAL_RETRY == 1
+  if (pkt->isRouteFlood()) {
+    if (action > ACTION_MANUAL_HOLD) {
+      trackFloodForward(pkt, action);   // first sight: we are relaying it
+    } else {
+      markFloodHeard(pkt);              // a copy of something already handled
+    }
+  }
+#endif
+
+  return action;
 }
 
 void MyMesh::onAnonDataRecv(mesh::Packet *packet, const uint8_t *secret, const mesh::Identity &sender,
@@ -1381,6 +1716,7 @@ MyMesh::MyMesh(mesh::MainBoard &board, mesh::Radio &radio, mesh::MillisecondCloc
   active_cli_path_hash_size = PATH_HASH_SIZE;
   memset(&pending_ping, 0, sizeof(pending_ping));
   _local_reply_sink = NULL;
+  clearFloodRetryState();
   recv_pkt_region = NULL;
 
 #if MAX_NEIGHBOURS
@@ -1409,6 +1745,7 @@ MyMesh::MyMesh(mesh::MainBoard &board, mesh::Radio &radio, mesh::MillisecondCloc
   _prefs.interference_threshold = 0; // disabled
   _prefs.cad_enabled = 0;            // hardware CAD before TX (off by default; 'set cad on')
   _prefs.loop_detect = LOOP_DETECT_MINIMAL;
+  _prefs.multi_acks = 1;             // default: send one extra ACK per hop for better ACK delivery
 
   // bridge defaults
   _prefs.bridge_enabled = 1;    // enabled
@@ -1447,6 +1784,7 @@ void MyMesh::begin(FILESYSTEM *fs) {
   _fs = fs;
   // load persisted prefs
   _cli.loadPrefs(_fs);
+  loadOtherPrefs();
   acl.load(_fs, self_id);
   // TODO: key_store.begin();
   region_map.load(_fs);
@@ -1676,6 +2014,25 @@ void MyMesh::formatPacketStatsReply(char *reply) {
                                        getNumRecvFlood(), getNumRecvDirect());
 }
 
+void MyMesh::formatFloodStatsReply(char *reply) {
+#if ENABLE_FLOOD_CONDITIONAL_RETRY == 1
+  uint32_t resolved = _flood_retry_confirmed + _flood_retry_failed;
+  uint32_t loss_permille = (resolved == 0) ? 0 : (_flood_retry_failed * 1000UL) / resolved;
+  sprintf(reply,
+          "{\"trk\":%lu,\"ok\":%lu,\"fail\":%lu,\"retry\":%lu,\"loss\":\"%lu.%lu%%\",\"leaf\":%d,\"max\":%d}",
+          _flood_retry_tracked,
+          _flood_retry_confirmed,
+          _flood_retry_failed,
+          _flood_retry_retransmits,
+          loss_permille / 10,
+          loss_permille % 10,
+          floodRetryIsLeaf() ? 1 : 0,
+          (int)_other_prefs.flood_max_retries);
+#else
+  strcpy(reply, "flood retry disabled");
+#endif
+}
+
 void MyMesh::saveIdentity(const mesh::LocalIdentity &new_id) {
 #if defined(NRF52_PLATFORM) || defined(STM32_PLATFORM)
   IdentityStore store(*_fs, "");
@@ -1824,6 +2181,32 @@ void MyMesh::handleCommand(uint32_t sender_timestamp, char *command, char *reply
         reply_start[0] = 0;
       }
     }
+  } else if (memcmp(command, "set flood.maxretry ", 19) == 0) {
+    int val = atoi(command + 19);
+    if (val < 0 || val > 10 || command[19] < '0' || command[19] > '9') {
+      strcpy(reply, "Err - valid range: 0-10 (0 = off)");
+    } else {
+      _other_prefs.flood_max_retries = (uint8_t)val;
+      if (val == 0) {
+        for (auto& slot : _flood_retry) slot.active = 0;   // off: forget what was pending
+      }
+      _flood_retry_fail_streak = 0;
+      saveOtherPrefs();
+      sprintf(reply, "OK flood.maxretry=%d", val);
+    }
+  } else if (memcmp(command, "set flood.timeout ", 18) == 0) {
+    int val = atoi(command + 18);
+    if (val < 500 || val > 10000) {
+      strcpy(reply, "Err - valid range: 500-10000 ms");
+    } else {
+      _other_prefs.flood_timeout_ms = (uint16_t)val;
+      saveOtherPrefs();
+      sprintf(reply, "OK flood.timeout=%d ms", val);
+    }
+  } else if (strcmp(command, "get flood") == 0) {
+    sprintf(reply, "flood.maxretry=%d flood.timeout=%d ms",
+            (int)_other_prefs.flood_max_retries,
+            (int)_other_prefs.flood_timeout_ms);
   } else{
     _cli.handleCommand(sender_timestamp, command, reply);  // common CLI commands
   }
@@ -1835,6 +2218,7 @@ void MyMesh::loop() {
 #endif
 
   mesh::Mesh::loop();
+  processFloodRetries();
 
   // drive an in-progress ping session (local or remote, both asynchronous)
   if (pending_ping.session_active) {
@@ -1942,5 +2326,14 @@ bool MyMesh::hasPendingWork() const {
   // a ping session is paced (PING_INTERVAL_MILLIS) and timed out (PING_TIMEOUT_MILLIS)
   // from loop(): sleeping in between would stretch both
   if (pending_ping.session_active) return true;
+#if ENABLE_FLOOD_CONDITIONAL_RETRY == 1
+  // A retry that is still due must not be slept through. At the edge of the mesh
+  // (leaf) nothing will be retransmitted, and a relay heard wakes the radio anyway.
+  if (!floodRetryIsLeaf()) {
+    for (const auto& slot : _flood_retry) {
+      if (slot.active) return true;
+    }
+  }
+#endif
   return _mgr->getOutboundTotal() > 0;
 }
