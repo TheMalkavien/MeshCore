@@ -15,4 +15,7 @@ public:
     // Returns true when the switch explicitly enables GPS in software.
     virtual bool pollGpsSwitch() { return false; }
     virtual bool detect(uint32_t timeout_ms) = 0;
+    // Called right before the MCU powers off into deep sleep. A driver that only puts the
+    // receiver in standby on stop() overrides this to really cut it.
+    virtual void prepareForDeepSleep() { stop(); }
 };

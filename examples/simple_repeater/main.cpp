@@ -11,6 +11,29 @@
   #include <helpers/nrf52/EthernetCLI.h>
 #endif
 
+#if defined(EVENT_DRIVEN_LOOP) && defined(ESP32) && defined(ESP_PLATFORM)
+  #include <helpers/esp32/ESP32EventLoop.h>
+  #ifndef EVENT_LOOP_IDLE_MAX_MS
+    #define EVENT_LOOP_IDLE_MAX_MS 500   // cap for UI/sensor housekeeping; LoRa DIO1 and the button wake the loop at once
+  #endif
+#endif
+
+#if defined(DISABLE_SERIAL_CONSOLE)
+  // No serial console in this build: the CLI code below talks to a stream that
+  // is never opened, reads nothing and drops what is printed.
+  class NullConsole : public Stream {
+  public:
+    void begin(unsigned long) { }
+    int available() override { return 0; }
+    int read() override { return -1; }
+    int peek() override { return -1; }
+    void flush() override { }
+    size_t write(uint8_t) override { return 1; }
+  };
+  static NullConsole null_console;
+  #define Serial null_console
+#endif
+
 StdRNG fast_rng;
 SimpleMeshTables tables;
 
@@ -56,6 +79,9 @@ void setup() {
   delay(1000);
 
   board.begin();
+#if defined(EVENT_DRIVEN_LOOP) && defined(ESP32) && defined(ESP_PLATFORM)
+  esp32_event_loop::disableUSBSerialJTAG();   // no-op unless DISABLE_SERIAL_CONSOLE; independent of Serial (UART0 here)
+#endif
 
 #ifdef HAS_EXTERNAL_WATCHDOG
   external_watchdog.begin();
@@ -140,10 +166,27 @@ void setup() {
   the_mesh.sendSelfAdvertisement(16000, false);
 #endif
 
+#if defined(EVENT_DRIVEN_LOOP) && defined(ESP32) && defined(ESP_PLATFORM)
+  esp32_event_loop::begin();
+#endif
+
   board.onBootComplete();
 }
 
 void loop() {
+#if defined(EVENT_DRIVEN_LOOP) && defined(ESP32) && defined(ESP_PLATFORM)
+  // Block here, which is the end of the previous pass: until the dispatcher's
+  // next deadline, capped for the UI. The SoC light-sleeps meanwhile, the
+  // receiver stays on, and DIO1 or the button resume the loop at once. The
+  // powersaving_enabled sleep at the bottom does nothing in this profile
+  // (ESP32Board::sleep()).
+  {
+    uint32_t wait_ms = the_mesh.getIdleWaitMillis();
+    if (wait_ms > EVENT_LOOP_IDLE_MAX_MS) wait_ms = EVENT_LOOP_IDLE_MAX_MS;
+    esp32_event_loop::waitForEvent(wait_ms);
+  }
+#endif
+
   // Handle Serial CLI
   int len = strlen(command);
   // `command` must stay NUL-terminated within its bounds. If it ever isn't,

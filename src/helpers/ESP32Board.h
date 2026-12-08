@@ -97,7 +97,7 @@ public:
   }
 
   virtual void powerOff() override;
-  void enterDeepSleep(uint32_t secs);
+  void enterDeepSleep(uint32_t secs, int wake_pin = -1, int wake_level = HIGH);
 
 #ifdef P_LORA_DIO_1
   uint32_t getIRQGpio() override {
@@ -121,6 +121,13 @@ public:
       delay(1);
       return;
     }
+
+#if defined(EVENT_DRIVEN_LOOP)
+    // The event-driven profile blocks its loop and lets the SoC light-sleep by
+    // itself; a manual esp_light_sleep_start() here would only fight the DIO1
+    // wake handshake of ESP32EventLoop.
+    return;
+#endif
 
     // Configure timer wakeup
     if (secs > 0) {
