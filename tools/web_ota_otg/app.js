@@ -1,4 +1,4 @@
-﻿const MAX_MESH_CMD_TEXT_LEN = 160;
+const MAX_MESH_CMD_TEXT_LEN = 160;
 // Longueur du jeton d'appariement des commandes CLI. 2 chiffres hexa, pas plus :
 // voir MeshCoreSerialClient.nextCliToken() pour la contrainte firmware.
 const CLI_TOKEN_HEX_LEN = 2;
@@ -35,7 +35,7 @@ const OTA_END_ATTEMPTS = 3;
 // Date de génération de l'outil, affichée dans l'en-tête pour savoir d'un coup
 // d'œil si la page chargée est la dernière. Tenue à jour par stamp.sh, avec la
 // meta 'ota-tool-build' et le '?v=' de index.html.
-const OTA_TOOL_BUILD = "2026-12-05 22:02";
+const OTA_TOOL_BUILD = "2026-12-08 11:30";
 // ERR_CODE_TABLE_FULL du companion : file TX pleine. Les erreurs d'envoi le
 // portent en suffixe '(code=N)' (voir sendOtaBinaryCmd et consorts) ; le motif
 // ancré évite de prendre code=30..39 pour lui.
@@ -3982,9 +3982,13 @@ async function sendRemoteReboot(targetHex) {
 async function checkImageAgainstStartReply(startReply, firmwareVariants) {
   const rawImage = firmwareVariants?.raw?.bytes || null;
 
-  // 'gz=0' n'est annoncé que par les ESP32 sans décompresseur : la cible est
-  // donc un ESP32, qui ne démarre qu'une image d'application (magic 0xE9).
-  if (/\bgz=0\b/.test(String(startReply || "")) && rawImage && rawImage[0] !== ESP32_IMAGE_MAGIC) {
+  // 'gz=0' sans 'vtor=' : ESP32 sans décompresseur, qui ne démarre qu'une
+  // image d'application (magic 0xE9). Une cible RP2040 annonce toujours
+  // 'vtor=' et peut aussi annoncer gz=0 (dual OTA : le shim copie l'image
+  // brute) ; sa disposition est vérifiée par le contrôle 'vtor=' à part.
+  const reply = String(startReply || "");
+  if (/\bgz=0\b/.test(reply) && !/\bvtor=[0-9a-f]{8}\b/i.test(reply)
+      && rawImage && rawImage[0] !== ESP32_IMAGE_MAGIC) {
     throw new Error(
       "Image refusée : la cible est un ESP32 (gz=0) mais le fichier n'est pas une image "
       + `d'application ESP32 (premier octet 0x${rawImage[0].toString(16).padStart(2, "0")}, 0xE9 attendu).`
