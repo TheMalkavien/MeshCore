@@ -9,6 +9,11 @@
   #include <pico_base/pico/ota_command.h>   // _OTA_COMMAND_FILE, as PicoOTA and the OTA stub use it
 #endif
 #include <string.h>
+#include <stddef.h>
+
+#if defined(MLK_DUAL_OTA)
+  #include "dual_ota/dual_ota_format.h"
+#endif
 
 // A session that stays armed/active with no OTA traffic (client gone, lost
 // abort packet) would otherwise inhibit sleep and hold the OTA clock profile
@@ -57,6 +62,132 @@ static_assert(RP2040_OTA_STAGE_BUFFER_BYTES <= 65535,
   #define _OTA_COMMAND_FILE "otacommand.bin"
 #endif
 
+#if defined(MLK_DUAL_OTA)
+// Dual OTA layout: UART bootloader (0x10000000) -> immutable shim (0x10004000)
+// -> application (0x10007000). The stock PicoOTA command is never executed here;
+// the shim consumes its own command (mcota2.cmd) and copies firmware.bin to the
+// application slot after checking its CRC. The shim does not inflate gzip.
+
+static uint32_t dualOTACRC32Update(uint32_t crc, const void *source, size_t length) {
+  const uint8_t *data = (const uint8_t *) source;
+  for (size_t i = 0; i < length; i++) {
+    crc ^= data[i];
+    for (uint8_t bit = 0; bit < 8; bit++) {
+      crc = (crc & 1u) ? ((crc >> 1) ^ 0xedb88320u) : (crc >> 1);
+    }
+  }
+  return crc;
+}
+
+// Stage 2 of the ESP32 migration reseals the UART header over the shim alone.
+// Until then the header still covers shim+application, so replacing the
+// application would make the bootloader refuse the next boot.
+static bool dualOTASerialHeaderFinalized() {
+  const MLKDualOTAUARTHeaderPrefix *header =
+      (const MLKDualOTAUARTHeaderPrefix *) MLK_DUAL_OTA_UART_HEADER_ADDRESS;
+  if (header->vtor != MLK_DUAL_OTA_SHIM_ADDRESS ||
+      header->size != MLK_DUAL_OTA_SHIM_SIZE) {
+    return false;
+  }
+  uint32_t shim_crc = ~dualOTACRC32Update(
+      0xffffffffu, (const void *) MLK_DUAL_OTA_SHIM_ADDRESS, MLK_DUAL_OTA_SHIM_SIZE);
+  return header->crc32 == shim_crc;
+}
+
+static bool dualOTAAppVectorsOK(const uint32_t vectors[2], size_t image_size) {
+  uint32_t stack = vectors[0];
+  uint32_t reset = vectors[1];
+  uint32_t reset_address = reset & ~1u;
+  uint32_t image_end = MLK_DUAL_OTA_APP_ADDRESS + (uint32_t) image_size;
+  return (stack & 3u) == 0u
+      && stack >= 0x20000000u && stack <= 0x20042000u
+      && (reset & 1u) != 0u
+      && reset_address >= MLK_DUAL_OTA_APP_ADDRESS
+      && reset_address < image_end
+      && image_end <= MLK_DUAL_OTA_FS_START;
+}
+
+static void removeDualOTACommand() {
+  LittleFS.remove(MLK_DUAL_OTA_COMMAND_TEMP);
+  LittleFS.remove(MLK_DUAL_OTA_COMMAND_FILE);
+}
+
+// Writes mcota2.cmd for the image Update just verified (MD5) in firmware.bin.
+static bool commitDualOTACommand(size_t image_size, char reply[]) {
+  static const uint8_t command_magic[8] = MLK_DUAL_OTA_COMMAND_MAGIC_BYTES;
+  // Core 0 has a 2 KiB stack on RP2040. Keep the CRC work buffer and the
+  // intentionally non-inline (656-byte) LittleFS record out of that stack.
+  static uint8_t buffer[1024];
+  static MLKDualOTACommand command;
+
+  // Updater always creates the stock PicoOTA command targeting XIP_BASE.
+  // The immutable shim ignores it, but remove it immediately so this staged
+  // image can never be dangerous if the flash layout is changed later.
+  LittleFS.remove(_OTA_COMMAND_FILE);
+  LittleFS.remove(MLK_DUAL_OTA_COMMAND_TEMP);
+
+  File firmware = LittleFS.open(MLK_DUAL_OTA_STAGED_FILE, "r");
+  if (!firmware || firmware.size() != image_size || image_size < 8
+      || image_size > MLK_DUAL_OTA_MAX_APP_SIZE) {
+    if (firmware) firmware.close();
+    strcpy(reply, "Err - invalid dual OTA image size");
+    return false;
+  }
+
+  uint32_t vectors[2];
+  if (firmware.read((uint8_t *) vectors, sizeof(vectors)) != sizeof(vectors)
+      || !dualOTAAppVectorsOK(vectors, image_size)
+      || !firmware.seek(0)) {
+    firmware.close();
+    strcpy(reply, "Err - firmware is not a 0x10007000 image");
+    return false;
+  }
+
+  uint32_t image_crc = 0xffffffffu;
+  size_t remaining = image_size;
+  while (remaining > 0) {
+    size_t length = remaining < sizeof(buffer) ? remaining : sizeof(buffer);
+    if (firmware.read(buffer, length) != length) {
+      firmware.close();
+      strcpy(reply, "Err - staged firmware read failed");
+      return false;
+    }
+    image_crc = dualOTACRC32Update(image_crc, buffer, length);
+    remaining -= length;
+  }
+  firmware.close();
+
+  memset(&command, 0, sizeof(command));
+  memcpy(command.magic, command_magic, sizeof(command.magic));
+  command.version = MLK_DUAL_OTA_COMMAND_VERSION;
+  command.header_size = sizeof(command);
+  command.target_address = MLK_DUAL_OTA_APP_ADDRESS;
+  command.file_offset = 0;
+  command.image_length = (uint32_t) image_size;
+  command.image_crc32 = ~image_crc;
+  strncpy(command.filename, MLK_DUAL_OTA_STAGED_FILE, sizeof(command.filename) - 1);
+  command.command_crc32 = ~dualOTACRC32Update(
+      0xffffffffu, &command, offsetof(MLKDualOTACommand, command_crc32));
+
+  File temp = LittleFS.open(MLK_DUAL_OTA_COMMAND_TEMP, "w");
+  if (!temp || temp.write((const uint8_t *) &command, sizeof(command)) != sizeof(command)) {
+    if (temp) temp.close();
+    LittleFS.remove(MLK_DUAL_OTA_COMMAND_TEMP);
+    strcpy(reply, "Err - dual OTA command write failed");
+    return false;
+  }
+  temp.close();
+
+  LittleFS.remove(MLK_DUAL_OTA_COMMAND_FILE);
+  if (!LittleFS.rename(MLK_DUAL_OTA_COMMAND_TEMP, MLK_DUAL_OTA_COMMAND_FILE)) {
+    LittleFS.remove(MLK_DUAL_OTA_COMMAND_TEMP);
+    strcpy(reply, "Err - dual OTA command commit failed");
+    return false;
+  }
+  return true;
+}
+#endif
+
 RP2040OTAController::RP2040OTAController()
   : LoRaOTASession({ RP2040_OTA_STAGE_BUFFER_BYTES, OTA_UPDATER_INTERNAL_BLOCK,
                      RP2040_OTA_SESSION_TIMEOUT_MS, RP2040_OTA_REBOOT_GRACE_MS }) {
@@ -98,7 +229,17 @@ static uint32_t nodeVectorTable() {
 // layout: a standard image on a node behind the ESP32 flasher or the dual OTA
 // shim (or the reverse) does not boot. Better to stop now than after a transfer.
 bool RP2040OTAController::backendCheckHead(const uint8_t *head, size_t len, char reply[]) {
-  if (head[0] == 0x1f && head[1] == 0x8b) return true;   // gzip: decompressed by the bootloader
+  if (head[0] == 0x1f && head[1] == 0x8b) {
+#if defined(MLK_DUAL_OTA)
+    // The shim copies firmware.bin verbatim: a gzip image would brick the slot
+    // (commitDualOTACommand's vector check would catch it, but only at 'end').
+    strcpy(_last_error, "Err - gzip not supported by dual OTA (gz=0)");
+    strcpy(reply, _last_error);
+    return false;
+#else
+    return true;   // gzip: decompressed by the bootloader
+#endif
+  }
   const uint32_t image_vtor = imageVectorTable(head, len);
   const uint32_t node_vtor = nodeVectorTable();
   if (node_vtor == 0 || image_vtor == node_vtor) return true;   // own layout unknown: do not block
@@ -155,6 +296,9 @@ void RP2040OTAController::cleanupAfterBoot() {
 // its blocks are released when the next Update.begin() replaces it.
 void RP2040OTAController::discardUpdate() {
   abortUpdate();
+#if defined(MLK_DUAL_OTA)
+  removeDualOTACommand();
+#endif
   LittleFS.remove(_OTA_COMMAND_FILE);
   LittleFS.remove(OTA_IMAGE_FILE);
 }
@@ -190,6 +334,18 @@ bool RP2040OTAController::backendReady() const {
 }
 
 bool RP2040OTAController::backendStart(char reply[]) {
+#if defined(MLK_DUAL_OTA)
+  // Stage 1 of the migration is bootable, but its UART header still covers
+  // shim+application: replacing the application now would invalidate it on the
+  // next reboot. Stage 2 seals only the immutable shim and makes LoRa OTA safe.
+  if (!dualOTASerialHeaderFinalized()) {
+    strcpy(reply, "Err - finish ESP32 migration stage 2");
+    OTA_DEBUG_PRINTLN("rejected: UART header is not finalized for dual OTA");
+    clearSession();
+    return false;
+  }
+#endif
+
   if (!LittleFS.begin()) {
     strcpy(reply, "Err - LittleFS unavailable");
     clearSession();
@@ -219,6 +375,9 @@ void RP2040OTAController::backendStartInfo(StartInfo &info) {
   // vtor=: where this node's vector table lives, so the client can refuse an
   // image linked for another flash layout before sending it.
   snprintf(info.extra, sizeof(info.extra), ", vtor=%08lx", (unsigned long) nodeVectorTable());
+#if defined(MLK_DUAL_OTA)
+  info.gz = 0;   // the shim copies firmware.bin verbatim
+#endif
 }
 
 bool RP2040OTAController::backendBegin(size_t size, const char *md5_hex, char reply[]) {
@@ -226,6 +385,17 @@ bool RP2040OTAController::backendBegin(size_t size, const char *md5_hex, char re
     strcpy(reply, "Err - OTA already running");
     return false;
   }
+
+#if defined(MLK_DUAL_OTA)
+  if (size > MLK_DUAL_OTA_MAX_APP_SIZE) {
+    OTA_DEBUG_PRINTLN("begin rejected: image too large for dual OTA app slot");
+    strcpy(reply, "Err - image exceeds dual OTA app slot");
+    return false;
+  }
+  // A newly armed transfer supersedes any command left from an earlier staged
+  // image. The running application is still intact at this point.
+  removeDualOTACommand();
+#endif
 
   // Nothing of an earlier update may survive into this one (see backendStart,
   // which normally did this already). The old image has to be removed, not
@@ -293,7 +463,13 @@ bool RP2040OTAController::backendEnd(char reply[]) {
     return false;
   }
 
-#if !defined(MLK_DUAL_OTA)   // that layout replaces the stock command with its own right here
+#if defined(MLK_DUAL_OTA)
+  // Update verified the MD5; replace the stock command with the shim's own.
+  if (!commitDualOTACommand(expectedSize(), reply)) {
+    OTA_DEBUG_PRINTLN("end failed: %s", reply);
+    return false;
+  }
+#else
   // Update.end() ignores the result of PicoOTA's commit: on a full filesystem
   // it reports success with no command written, and the reboot would then
   // flash nothing while the client was told 'staged'. Reported with the
