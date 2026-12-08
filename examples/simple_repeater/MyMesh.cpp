@@ -76,6 +76,18 @@
 #define PING_MAX_COUNT               100   // max pings accepted by a single 'ping' command
 #define PING_INTERVAL_MILLIS         1700   // pacing gap between consecutive pings (>= CLI_REPLY_DELAY_MILLIS so remote replies keep their order)
 
+// Route discovery ('trace') reuses the standard encrypted anonymous-login -> PATH exchange.
+// Intermediate relays and the target need no trace-specific firmware; three unique floods
+// can sample different propagation trees.
+#define TRACE_PROBE_INTERVAL_MILLIS       8000   // between probes, counted from the actual transmission
+#define TRACE_REPLY_TIMEOUT_MILLIS       60000   // collection window after each transmitted probe
+#define TRACE_SESSION_MAX_MILLIS         90000   // hard limit on the whole probe phase
+#define TRACE_REMOTE_START_DELAY_MILLIS   1500   // lets the immediate CLI reply leave before the first probe
+#define TRACE_LINE_DELAY_MILLIS           1000   // pacing of remote report lines (>= CLI_REPLY_DELAY_MILLIS keeps their order)
+#define TRACE_REPORT_MAX_MILLIS          60000
+#define TRACE_REPORT_RETRY_MILLIS          500
+#define TRACE_LOGIN_DATA_LEN                 9
+
 /* --------------------- Conditional flood retry ------------------------ */
 
 #ifndef ENABLE_FLOOD_CONDITIONAL_RETRY
@@ -138,16 +150,35 @@ void MyMesh::putNeighbour(const mesh::Identity &id, uint32_t timestamp, float sn
 #endif
 }
 
-// Nearest scheduled wake for a low-power idle: the deadline of an in-progress ping
-// session, and the earliest deadline among the active flood-retry slots.
+// Nearest scheduled wake for a low-power idle: the deadline of an in-progress ping or
+// trace session, and the earliest deadline among the active flood-retry slots.
 // Returns 0 when nothing is pending.
 uint32_t MyMesh::nextAppWake(uint32_t now) const {
   uint32_t best = 0;
-  (void)now;
 
   if (pending_ping.session_active && (pending_ping.active || pending_ping.next_pending)) {
     best = pending_ping.active ? pending_ping.expiry_at : pending_ping.next_at;
     if (best == 0) best = 1;   // 0 is this hook's "nothing pending", and a deadline can land on it
+  }
+  if (pending_trace.session_active) {
+    uint32_t t = now;   // nothing scheduled (a probe waits in the TX queue, a local report is due): right away
+    if (pending_trace.phase == TRACE_PHASE_PROBE) {
+      t = pending_trace.hard_deadline;
+      if (!pending_trace.tx_pending) {
+        uint32_t work = now;
+        if (pending_trace.next_probe < TRACE_DISCOVERY_PROBES) {
+          work = pending_trace.next_probe_at;
+        } else if (pending_trace.has_deadline) {
+          work = pending_trace.deadline;
+        }
+        if ((int32_t)(work - t) < 0) t = work;
+      }
+    } else if (pending_trace.owner.reply_remote) {
+      t = pending_trace.next_report_at;
+      if ((int32_t)(pending_trace.report_deadline - t) < 0) t = pending_trace.report_deadline;
+    }
+    if (t == 0) t = 1;
+    if (best == 0 || (int32_t)(t - best) < 0) best = t;
   }
 #if ENABLE_FLOOD_CONDITIONAL_RETRY == 1
   for (int i = 0; i < (int)(sizeof(_flood_retry) / sizeof(_flood_retry[0])); i++) {
@@ -162,7 +193,9 @@ uint32_t MyMesh::nextAppWake(uint32_t now) const {
 }
 
 // Resolves a full pubkey, or a unique prefix matched against the neighbours table.
-bool MyMesh::resolvePingTarget(const char* destination, mesh::Identity& target, char* error_reply) {
+// 'trace' (for_trace) reaches beyond the neighbours: its prefix is also matched against
+// the ACL, must be at least TRACE_MIN_PREFIX_SIZE bytes, and its hex is validated.
+bool MyMesh::resolveNodeTarget(const char* destination, mesh::Identity& target, char* error_reply, bool for_trace) {
   while (*destination == ' ') {
     destination++;
   }
@@ -176,6 +209,14 @@ bool MyMesh::resolvePingTarget(const char* destination, mesh::Identity& target, 
     strcpy(error_reply, "Err - hex length must be even");
     return false;
   }
+  if (for_trace) {   // Utils::fromHex() takes any character
+    for (const char* p = destination; *p; p++) {
+      if (!isxdigit((unsigned char)*p)) {
+        strcpy(error_reply, "Err - bad pubkey/prefix (hex only)");
+        return false;
+      }
+    }
+  }
 
   if (hex_len == PUB_KEY_SIZE * 2) {
     if (!mesh::Utils::fromHex(target.pub_key, PUB_KEY_SIZE, destination)) {
@@ -186,6 +227,10 @@ bool MyMesh::resolvePingTarget(const char* destination, mesh::Identity& target, 
     int prefix_len = hex_len / 2;
     if (prefix_len <= 0 || prefix_len > PUB_KEY_SIZE) {
       strcpy(error_reply, "Err - bad pubkey prefix");
+      return false;
+    }
+    if (for_trace && prefix_len < TRACE_MIN_PREFIX_SIZE) {
+      strcpy(error_reply, "Err - prefix too short (4 hex chars min)");
       return false;
     }
 
@@ -207,8 +252,18 @@ bool MyMesh::resolvePingTarget(const char* destination, mesh::Identity& target, 
       }
     }
 #endif
+    if (for_trace) {
+      for (int i = 0; i < acl.getNumClients(); i++) {
+        const mesh::Identity& id = acl.getClientByIdx(i)->id;
+        if (memcmp(id.pub_key, prefix, prefix_len) != 0) continue;
+        if (matches > 0 && id.matches(target)) continue;   // the neighbour already counted
+        target = id;
+        matches++;
+      }
+    }
     if (matches == 0) {
-      strcpy(error_reply, "Err - neighbor not found");
+      strcpy(error_reply, for_trace ? "Err - unknown prefix (not a neighbor nor in ACL): use the full pubkey"
+                                    : "Err - neighbor not found");
       return false;
     }
     if (matches > 1) {
@@ -218,10 +273,22 @@ bool MyMesh::resolvePingTarget(const char* destination, mesh::Identity& target, 
   }
 
   if (target.matches(self_id)) {
-    strcpy(error_reply, "Err - cannot ping self");
+    strcpy(error_reply, for_trace ? "Err - cannot trace self" : "Err - cannot ping self");
     return false;
   }
   return true;
+}
+
+// Remembers who is running the CLI command being handled, for its asynchronous replies.
+void MyMesh::captureCliOwner(AsyncCliOwner& owner, bool reply_remote, const char* cli_prefix) {
+  owner.reply_remote = reply_remote;
+  owner.local_out = _local_reply_sink;
+  owner.requester = active_cli_client ? active_cli_client->id : self_id;
+  owner.requester_path_hash_size = active_cli_path_hash_size > 0 ? active_cli_path_hash_size : PATH_HASH_SIZE;
+  // Region of the request, kept by id for the async replies: recv_pkt_region is per-packet state
+  owner.req_has_region = reply_remote && recv_pkt_region != NULL;
+  owner.req_region_id = owner.req_has_region ? recv_pkt_region->id : 0;
+  StrHelper::strncpy(owner.cli_prefix, cli_prefix ? cli_prefix : "", sizeof(owner.cli_prefix));
 }
 
 bool MyMesh::startPingSession(const mesh::Identity& target, uint16_t count, bool reply_remote,
@@ -230,17 +297,14 @@ bool MyMesh::startPingSession(const mesh::Identity& target, uint16_t count, bool
     strcpy(error_reply, "Err - ping busy");
     return false;
   }
+  if (pending_trace.session_active) {   // one long-running session at a time
+    strcpy(error_reply, "Err - trace in progress ('trace stop' to cancel)");
+    return false;
+  }
 
   pending_ping.session_active = true;
-  pending_ping.reply_remote = reply_remote;
-  pending_ping.local_out = _local_reply_sink;
+  captureCliOwner(pending_ping.owner, reply_remote, cli_prefix);
   pending_ping.target = target;
-  pending_ping.requester = active_cli_client ? active_cli_client->id : self_id;
-  pending_ping.requester_path_hash_size = active_cli_path_hash_size > 0 ? active_cli_path_hash_size : PATH_HASH_SIZE;
-  // Region of the request, kept by id for the async replies: recv_pkt_region is per-packet state
-  pending_ping.req_has_region = reply_remote && recv_pkt_region != NULL;
-  pending_ping.req_region_id = pending_ping.req_has_region ? recv_pkt_region->id : 0;
-  StrHelper::strncpy(pending_ping.cli_prefix, cli_prefix ? cli_prefix : "", sizeof(pending_ping.cli_prefix));
   pending_ping.count = count;
   pending_ping.seq = 0;
   pending_ping.recv = 0;
@@ -377,51 +441,55 @@ void MyMesh::writeLocalReply(void (*sink)(const char* reply), const char* line) 
   }
 }
 
-// Reports a per-ping line or the summary to whoever started the session: the local
-// console, or the remote requester (one CLI-data datagram).
-void MyMesh::sendPingLine(bool summary) {
+// Sends one line of an asynchronous CLI session (ping, trace) to whoever started it: the
+// local console, or the remote requester (one CLI-data datagram, scoped like the request).
+// Returns 1 when written/queued, 0 when the packet pool is momentarily empty, and -1 when
+// the remote requester is no longer known.
+int MyMesh::sendAsyncCliLine(const AsyncCliOwner& owner, const char* text) {
   ClientInfo* client = NULL;
-  if (pending_ping.reply_remote) {
-    client = acl.getClient(pending_ping.requester.pub_key, PUB_KEY_SIZE);
-    if (client == NULL) {
-      endPingSession();
-      return;
-    }
+  if (owner.reply_remote) {
+    client = acl.getClient(owner.requester.pub_key, PUB_KEY_SIZE);
+    if (client == NULL) return -1;
   }
 
   uint8_t temp[5 + CommonCLI::MAX_CMD_PREFIX_LEN + 161];
   char* reply = (char*)&temp[5];
-  reply[0] = 0;
-  if (pending_ping.cli_prefix[0]) {
-    strcpy(reply, pending_ping.cli_prefix);
-    reply += strlen(reply);
-  }
-  if (summary) {
-    formatPingSummary(reply);
-  } else {
-    formatPingLine(reply);
+  StrHelper::strncpy(reply, owner.cli_prefix, CommonCLI::MAX_CMD_PREFIX_LEN + 1);
+  StrHelper::strncpy(reply + strlen(reply), text, 161);
+
+  if (!owner.reply_remote) {
+    writeLocalReply(owner.local_out, reply);
+    return 1;
   }
 
-  if (!pending_ping.reply_remote) {
-    writeLocalReply(pending_ping.local_out, (char*)&temp[5]);
-    return;
-  }
-
-  int text_len = strlen((char*)&temp[5]);
+  int text_len = strlen(reply);
   uint32_t timestamp = getRTCClock()->getCurrentTimeUnique();
   memcpy(temp, &timestamp, 4);
   temp[4] = (TXT_TYPE_CLI_DATA << 2);
 
   auto pkt = createDatagram(PAYLOAD_TYPE_TXT_MSG, client->id, client->shared_secret, temp, 5 + text_len);
-  if (pkt) {
-    if (client->out_path_len == OUT_PATH_UNKNOWN) {
-      // scope it like the request, as an immediate CLI reply would have been (a Region
-      // removed since then falls back to the default scope)
-      const RegionEntry* req_region = pending_ping.req_has_region ? region_map.findById(pending_ping.req_region_id) : NULL;
-      sendFloodReplyFor(req_region, pkt, CLI_REPLY_DELAY_MILLIS, pending_ping.requester_path_hash_size);
-    } else {
-      sendDirect(pkt, client->out_path, client->out_path_len, CLI_REPLY_DELAY_MILLIS);
-    }
+  if (pkt == NULL) return 0;
+  if (client->out_path_len == OUT_PATH_UNKNOWN) {
+    // scope it like the request, as an immediate CLI reply would have been (a Region
+    // removed since then falls back to the default scope)
+    const RegionEntry* req_region = owner.req_has_region ? region_map.findById(owner.req_region_id) : NULL;
+    sendFloodReplyFor(req_region, pkt, CLI_REPLY_DELAY_MILLIS, owner.requester_path_hash_size);
+  } else {
+    sendDirect(pkt, client->out_path, client->out_path_len, CLI_REPLY_DELAY_MILLIS);
+  }
+  return 1;
+}
+
+// Reports a per-ping line or the summary to whoever started the session.
+void MyMesh::sendPingLine(bool summary) {
+  char text[161];
+  if (summary) {
+    formatPingSummary(text);
+  } else {
+    formatPingLine(text);
+  }
+  if (sendAsyncCliLine(pending_ping.owner, text) < 0) {
+    endPingSession();   // requester is gone
   }
 }
 
@@ -436,7 +504,7 @@ void MyMesh::completePingAndAdvance() {
     pending_ping.next_pending = true;
   } else {
     // a single local ping keeps its legacy one-line reply
-    if (pending_ping.reply_remote || pending_ping.count > 1) sendPingLine(true);  // global summary
+    if (pending_ping.owner.reply_remote || pending_ping.count > 1) sendPingLine(true);  // global summary
     endPingSession();
   }
 }
@@ -447,16 +515,402 @@ void MyMesh::stopPingSession() {
     pending_ping.active = false;
     pending_ping.seq--;
   }
-  if (pending_ping.reply_remote || pending_ping.count > 1) sendPingLine(true);
+  if (pending_ping.owner.reply_remote || pending_ping.count > 1) sendPingLine(true);
   endPingSession();
 }
 
 void MyMesh::endPingSession() {
   pending_ping.session_active = false;
   pending_ping.active = false;
-  pending_ping.reply_remote = false;
+  pending_ping.owner.reply_remote = false;
   pending_ping.next_pending = false;
-  pending_ping.cli_prefix[0] = 0;
+  pending_ping.owner.cli_prefix[0] = 0;
+}
+
+/* ----------------------- trace (flood route discovery) ------------------ */
+
+// Starts a session and writes its first line to 'reply' (the immediate CLI reply). Nothing
+// is transmitted from here: loop() sends the probes, collects the PATH replies and reports.
+bool MyMesh::startTraceSession(const mesh::Identity& target, bool reply_remote, const char* cli_prefix,
+                               char* reply) {
+  if (pending_trace.session_active) {
+    strcpy(reply, "Err - trace busy");
+    return false;
+  }
+  if (pending_ping.session_active) {   // one long-running session at a time
+    strcpy(reply, "Err - ping in progress ('ping stop' to cancel)");
+    return false;
+  }
+
+  memset(&pending_trace, 0, sizeof(pending_trace));
+  pending_trace.session_active = true;
+  pending_trace.phase = TRACE_PHASE_PROBE;
+  captureCliOwner(pending_trace.owner, reply_remote, cli_prefix);
+  pending_trace.target = target;
+  self_id.calcSharedSecret(pending_trace.target_secret, target);
+  pending_trace.started_at = millis();
+  pending_trace.hard_deadline = futureMillis(TRACE_SESSION_MAX_MILLIS);
+  pending_trace.next_probe_at = futureMillis(reply_remote ? TRACE_REMOTE_START_DELAY_MILLIS : 0);
+
+  char target_hex[TRACE_NODE_HASH_SIZE * 2 + 1];
+  mesh::Utils::toHex(target_hex, target.pub_key, TRACE_NODE_HASH_SIZE);
+  sprintf(reply, "trace %s: flooding %u login probes, routes follow (max %us)", target_hex,
+          (unsigned)TRACE_DISCOVERY_PROBES, (unsigned)(TRACE_SESSION_MAX_MILLIS / 1000));
+  return true;
+}
+
+mesh::Packet* MyMesh::createTraceDiscoveryProbe(uint32_t tag) {
+  // A simple_repeater reads its password at byte 4, which stays empty. A room server reads a
+  // sync_since value at bytes 4..7 and its password at byte 8: use a non-empty discriminator there
+  // (and a future sync timestamp) so it does not mistake trace for an empty-password full-history
+  // login. A room explicitly configured allow_read_only may still accept any password by policy.
+  uint8_t data[TRACE_LOGIN_DATA_LEN] = {0};
+  memcpy(data, &tag, sizeof(tag));
+  data[5] = data[6] = data[7] = 0xFF;
+  data[8] = 0x01;
+  return createAnonDatagram(PAYLOAD_TYPE_ANON_REQ, self_id, pending_trace.target,
+                            pending_trace.target_secret, data, sizeof(data));
+}
+
+// True for one of this session's probes (unsent_only: one that has not been transmitted yet).
+bool MyMesh::isPendingTraceProbe(const mesh::Packet* packet, bool unsent_only) const {
+  if (!packet || !pending_trace.session_active || pending_trace.phase != TRACE_PHASE_PROBE
+      || !packet->isRouteFlood()) return false;
+  if (packet->getPayloadType() != PAYLOAD_TYPE_ANON_REQ) return false;
+
+  uint8_t packet_hash[MAX_HASH_SIZE];
+  packet->calculatePacketHash(packet_hash);
+  for (uint8_t i = 0; i < pending_trace.sent_count; i++) {
+    const TraceProbeRec& rec = pending_trace.sent[i];
+    if (rec.active && (!unsent_only || !rec.transmitted)
+        && memcmp(rec.packet_hash, packet_hash, MAX_HASH_SIZE) == 0) return true;
+  }
+  return false;
+}
+
+// Stores one authenticated login PATH: out_path/out_path_len is the outward path the target
+// received (from the encrypted body), the packet's own path is the return it travelled.
+void MyMesh::recordTraceResponse(mesh::Packet* packet, const uint8_t* out_path, uint8_t out_path_len) {
+  if (!mesh::Packet::isValidPathLen(out_path_len)
+      || !mesh::Packet::isValidPathLen(packet->path_len)) return;
+  // path_len is a packed descriptor, not a byte count
+  uint8_t out_bytes = (out_path_len & 63) * ((out_path_len >> 6) + 1);
+  uint8_t back_bytes = packet->getPathByteLen();
+  if (out_bytes > MAX_PATH_SIZE || back_bytes > MAX_PATH_SIZE) return;
+
+  pending_trace.responses_received++;
+  TraceResult* result = NULL;
+  for (uint8_t i = 0; i < pending_trace.routes_found; i++) {
+    TraceResult& candidate = pending_trace.results[i];
+    if (candidate.out_path_len == out_path_len && candidate.back_path_len == packet->path_len
+        && memcmp(candidate.out_path, out_path, out_bytes) == 0
+        && memcmp(candidate.back_path, packet->path, back_bytes) == 0) {
+      result = &candidate;
+      break;
+    }
+  }
+
+  if (result == NULL) {
+    if (pending_trace.routes_found >= TRACE_MAX_RESULTS) return;
+    result = &pending_trace.results[pending_trace.routes_found++];
+    memset(result, 0, sizeof(*result));
+    result->out_path_len = out_path_len;
+    memcpy(result->out_path, out_path, out_bytes);
+    result->back_path_len = packet->path_len;
+    memcpy(result->back_path, packet->path, back_bytes);
+  }
+
+  result->replies++;
+  result->last_snr = (int8_t)(packet->getSNR() * 4.0f);
+}
+
+void MyMesh::sendNextTraceProbe() {
+  if (pending_trace.next_probe >= TRACE_DISCOVERY_PROBES || pending_trace.sent_count >= TRACE_DISCOVERY_PROBES) {
+    return;
+  }
+
+  uint32_t tag = getRTCClock()->getCurrentTimeUnique();
+  mesh::Packet* packet = createTraceDiscoveryProbe(tag);
+  if (packet == NULL) {   // packet pool momentarily empty
+    if (pending_trace.pool_misses < 0xFF) pending_trace.pool_misses++;
+    pending_trace.next_probe_at = futureMillis(1000);
+    return;
+  }
+
+  // recorded before it is queued: onFloodQueued() must already recognise it
+  TraceProbeRec* rec = &pending_trace.sent[pending_trace.sent_count++];
+  memset(rec, 0, sizeof(*rec));
+  rec->active = true;
+  packet->calculatePacketHash(rec->packet_hash);
+  pending_trace.next_probe++;
+  pending_trace.tx_pending = true;
+
+  uint8_t hash_size = _prefs.path_hash_mode + 1;
+  if (hash_size < 1 || hash_size > 3) hash_size = PATH_HASH_SIZE;
+  sendFloodScoped(default_scope, packet, 0, hash_size);
+}
+
+// Called from logTx()/logTxFail(): the probe timers run from the real transmission, so a
+// probe held back by the duty cycle or a busy channel does not eat its own reply window.
+void MyMesh::noteTraceTx(mesh::Packet* packet, bool success) {
+  if (!isPendingTraceProbe(packet, true)) return;
+
+  uint8_t packet_hash[MAX_HASH_SIZE];
+  packet->calculatePacketHash(packet_hash);
+  TraceProbeRec* rec = NULL;
+  for (uint8_t i = 0; i < pending_trace.sent_count; i++) {
+    if (pending_trace.sent[i].active && !pending_trace.sent[i].transmitted
+        && memcmp(pending_trace.sent[i].packet_hash, packet_hash, MAX_HASH_SIZE) == 0) {
+      rec = &pending_trace.sent[i];
+      break;
+    }
+  }
+  if (rec == NULL) return;
+
+  pending_trace.tx_pending = false;
+  if (!success) {
+    // A radio failure did not put a discovery probe on air. Reuse this slot (always the last
+    // one: a single probe is queued at a time) so the command still attempts three actual
+    // floods, bounded by the session hard deadline.
+    memset(rec, 0, sizeof(*rec));
+    if (pending_trace.sent_count > 0) pending_trace.sent_count--;
+    if (pending_trace.next_probe > 0) pending_trace.next_probe--;
+    if (pending_trace.tx_failures < 0xFF) pending_trace.tx_failures++;
+    pending_trace.next_probe_at = futureMillis(1000);
+    return;
+  }
+
+  rec->transmitted = true;
+  rec->expires_at = futureMillis(TRACE_REPLY_TIMEOUT_MILLIS);
+  pending_trace.probes_sent++;
+  pending_trace.next_probe_at = futureMillis(TRACE_PROBE_INTERVAL_MILLIS);
+  if (!pending_trace.has_deadline || (int32_t)(rec->expires_at - pending_trace.deadline) > 0) {
+    pending_trace.deadline = rec->expires_at;
+    pending_trace.has_deadline = true;
+  }
+
+  // progress goes to a local console only: sending it to a remote requester would put our
+  // own transmissions in the middle of the replies being collected
+  if (!pending_trace.owner.reply_remote) {
+    char line[TRACE_LINE_MAX];
+    sprintf(line, "probe %u/%u sent", (unsigned)pending_trace.probes_sent, (unsigned)TRACE_DISCOVERY_PROBES);
+    sendAsyncCliLine(pending_trace.owner, line);
+  }
+}
+
+// Withdraws the probe still waiting in the TX queue, if any.
+void MyMesh::cancelPendingTraceTx() {
+  if (!pending_trace.tx_pending) return;
+
+  TraceProbeRec* rec = NULL;
+  for (uint8_t i = 0; i < pending_trace.sent_count; i++) {
+    if (pending_trace.sent[i].active && !pending_trace.sent[i].transmitted) {
+      rec = &pending_trace.sent[i];
+      break;
+    }
+  }
+  if (rec) {
+    int count = _mgr->getOutboundTotal();
+    for (int i = 0; i < count; i++) {
+      mesh::Packet* queued = _mgr->getOutboundByIdx(i);
+      if (!queued || !queued->isRouteFlood()) continue;
+      if (queued->getPayloadType() != PAYLOAD_TYPE_ANON_REQ) continue;
+      uint8_t packet_hash[MAX_HASH_SIZE];
+      queued->calculatePacketHash(packet_hash);
+      if (memcmp(packet_hash, rec->packet_hash, MAX_HASH_SIZE) == 0) {
+        mesh::Packet* removed = _mgr->removeOutboundByIdx(i);
+        if (removed) releasePacket(removed);
+        break;
+      }
+    }
+    rec->active = false;
+  }
+  pending_trace.tx_pending = false;
+  if (pending_trace.tx_failures < 0xFF) pending_trace.tx_failures++;
+}
+
+// Drives the session from loop(): never blocks.
+void MyMesh::driveTrace() {
+  if (pending_trace.phase == TRACE_PHASE_REPORT) {
+    if (!pending_trace.owner.reply_remote) {
+      // a local console takes the whole report at once (bounded: it cannot fail to progress)
+      for (uint8_t n = 0; n < 64 && pending_trace.session_active; n++) {
+        sendNextTraceReportLine();
+      }
+      endTraceSession();
+    } else if (millisHasNowPassed(pending_trace.report_deadline)) {
+      sendAsyncCliLine(pending_trace.owner, "Err - trace report incomplete (timeout)");
+      endTraceSession();
+    } else if (millisHasNowPassed(pending_trace.next_report_at)) {
+      bool queued = sendNextTraceReportLine();
+      if (pending_trace.session_active) {
+        pending_trace.next_report_at = futureMillis(queued ? TRACE_LINE_DELAY_MILLIS
+                                                          : TRACE_REPORT_RETRY_MILLIS);
+      }
+    }
+    return;
+  }
+  if (pending_trace.phase != TRACE_PHASE_PROBE) return;
+
+  if (millisHasNowPassed(pending_trace.hard_deadline)) {
+    cancelPendingTraceTx();
+    finishTrace();
+    return;
+  }
+  if (pending_trace.tx_pending) return;   // waiting for the radio: see noteTraceTx()
+  if (pending_trace.next_probe < TRACE_DISCOVERY_PROBES) {
+    if (millisHasNowPassed(pending_trace.next_probe_at)) sendNextTraceProbe();
+  } else if (!pending_trace.has_deadline || millisHasNowPassed(pending_trace.deadline)
+             || pending_trace.responses_received >= pending_trace.probes_sent) {
+    // every probe got its (single) reply: nothing more can arrive, no need to wait the window out
+    finishTrace();
+  }
+}
+
+// Ends the probe phase and hands over to the report.
+void MyMesh::finishTrace() {
+  pending_trace.elapsed_ms = millis() - pending_trace.started_at;
+  if (pending_trace.routes_found == 0) {
+    if (pending_trace.probes_sent == 0 && pending_trace.pool_misses > 0) {
+      pending_trace.fail = TRACE_FAIL_POOL;
+    } else if (pending_trace.probes_sent == 0 && pending_trace.tx_failures > 0) {
+      pending_trace.fail = TRACE_FAIL_TX;
+    } else {
+      pending_trace.fail = TRACE_FAIL_NO_ROUTE;
+    }
+  }
+  pending_trace.phase = TRACE_PHASE_REPORT;
+  pending_trace.report_candidate = pending_trace.report_part = pending_trace.report_path_pos = 0;
+  pending_trace.next_report_at = futureMillis(0);
+  pending_trace.report_deadline = futureMillis(TRACE_REPORT_MAX_MILLIS);
+}
+
+void MyMesh::formatTraceRouteHeader(char* out, size_t out_sz, const TraceResult& result, uint8_t route_no) const {
+  char node[TRACE_NODE_HASH_SIZE * 2 + 1];
+  mesh::Utils::toHex(node, pending_trace.target.pub_key, TRACE_NODE_HASH_SIZE);
+  int n = snprintf(out, out_sz - 12, "route %u/%u node=%s replies=%u last_snr=",   // 12: room for the SNR
+                   (unsigned)route_no, (unsigned)pending_trace.routes_found, node, (unsigned)result.replies);
+  if (n > 0 && (size_t)n < out_sz - 12) printCentis(out + n, result.last_snr * 25);   // not %f: see printCentis()
+}
+
+// One line of relay hashes of a leg, from hop 'start'. Returns the next hop to print,
+// which equals the leg's hop count once it is complete.
+uint8_t MyMesh::formatTracePathChunk(char* out, size_t out_sz, const TraceResult& result,
+                                     bool back, uint8_t start) const {
+  // path_len is a packed descriptor: hash count in the low 6 bits, hash size above
+  uint8_t path_len = back ? result.back_path_len : result.out_path_len;
+  const uint8_t* path = back ? result.back_path : result.out_path;
+  uint8_t count = path_len & 63;
+  uint8_t hash_size = (path_len >> 6) + 1;
+  char* p = out;
+  char* limit = out + out_sz - 8;   // keeps room for " .." and the terminator
+  p += sprintf(p, "%s%s:", back ? "back" : "out", start ? "+" : " ");
+
+  if (count == 0) {
+    strcpy(p, " direct");
+    return 0;
+  }
+  uint8_t pos = start;
+  while (pos < count && (pos + 1) * hash_size <= MAX_PATH_SIZE && p + 1 + hash_size * 2 < limit) {
+    *p++ = (pos == start) ? ' ' : '/';
+    mesh::Utils::toHex(p, &path[pos * hash_size], hash_size);
+    p += hash_size * 2;
+    pos++;
+  }
+  if (pos < count) strcpy(p, " ..");
+  else *p = 0;
+  return pos;
+}
+
+void MyMesh::formatTraceSummary(char* out, size_t out_sz) const {
+  const char* cut = pending_trace.stopped ? " (stopped)" : "";
+  if (pending_trace.routes_found > 0) {
+    snprintf(out, out_sz, "--- trace: routes=%u responses=%u probes=%u elapsed=%lus%s",
+             (unsigned)pending_trace.routes_found, (unsigned)pending_trace.responses_received,
+             (unsigned)pending_trace.probes_sent, (unsigned long)(pending_trace.elapsed_ms / 1000), cut);
+  } else if (pending_trace.stopped) {
+    snprintf(out, out_sz, "--- trace: stopped, no reply yet (%u probes sent)", (unsigned)pending_trace.probes_sent);
+  } else if (pending_trace.fail == TRACE_FAIL_POOL) {
+    snprintf(out, out_sz, "Err - packet pool empty (%u attempts)", (unsigned)pending_trace.pool_misses);
+  } else if (pending_trace.fail == TRACE_FAIL_TX) {
+    snprintf(out, out_sz, "Err - radio queue/send failed (%u attempts)", (unsigned)pending_trace.tx_failures);
+  } else {
+    snprintf(out, out_sz, "--- trace: no route found - target unreachable or guest login refused (%u probes)",
+             (unsigned)pending_trace.probes_sent);
+  }
+}
+
+// Emits the next line of the report (a route header, a chunk of one of its two legs, or
+// the closing summary, which ends the session). Returns false when the line could not be
+// queued and must be tried again.
+bool MyMesh::sendNextTraceReportLine() {
+  char line[TRACE_LINE_MAX];
+  bool is_summary = pending_trace.report_candidate >= pending_trace.routes_found;
+  uint8_t next_pos = 0;
+
+  if (is_summary) {
+    formatTraceSummary(line, sizeof(line));
+  } else {
+    const TraceResult& result = pending_trace.results[pending_trace.report_candidate];
+    if (pending_trace.report_part == 0) {
+      formatTraceRouteHeader(line, sizeof(line), result, pending_trace.report_candidate + 1);
+    } else {
+      next_pos = formatTracePathChunk(line, sizeof(line), result, pending_trace.report_part == 2,
+                                      pending_trace.report_path_pos);
+    }
+  }
+
+  int sent = sendAsyncCliLine(pending_trace.owner, line);
+  if (sent < 0) {   // requester is gone
+    endTraceSession();
+    return false;
+  }
+  if (sent == 0) return false;   // packet pool momentarily empty
+
+  if (is_summary) {
+    endTraceSession();
+  } else if (pending_trace.report_part == 0) {
+    pending_trace.report_part = 1;   // outward leg next
+    pending_trace.report_path_pos = 0;
+  } else {
+    const TraceResult& result = pending_trace.results[pending_trace.report_candidate];
+    uint8_t count = (pending_trace.report_part == 2 ? result.back_path_len : result.out_path_len) & 63;
+    if (next_pos >= count || next_pos <= pending_trace.report_path_pos) {   // leg complete (or no progress)
+      pending_trace.report_path_pos = 0;
+      if (pending_trace.report_part == 1) {
+        pending_trace.report_part = 2;   // return leg next
+      } else {
+        pending_trace.report_part = 0;
+        pending_trace.report_candidate++;
+      }
+    } else {
+      pending_trace.report_path_pos = next_pos;   // long path: continues on a "+" line
+    }
+  }
+  return true;
+}
+
+// Cancels the session in progress, reporting what was collected so far to its owner.
+void MyMesh::stopTraceSession() {
+  if (pending_trace.phase != TRACE_PHASE_PROBE) {   // already reporting: just cut it short
+    endTraceSession();
+    return;
+  }
+  cancelPendingTraceTx();
+  pending_trace.stopped = true;
+  finishTrace();
+  if (!pending_trace.owner.reply_remote) driveTrace();   // local: print it now, before the "OK"
+}
+
+void MyMesh::endTraceSession() {
+  memset(pending_trace.target_secret, 0, sizeof(pending_trace.target_secret));
+  memset(pending_trace.sent, 0, sizeof(pending_trace.sent));
+  pending_trace.sent_count = 0;
+  pending_trace.session_active = false;
+  pending_trace.tx_pending = false;
+  pending_trace.phase = TRACE_PHASE_IDLE;
+  pending_trace.owner.reply_remote = false;
+  pending_trace.owner.cli_prefix[0] = 0;
 }
 
 void MyMesh::loadOtherPrefs() {
@@ -529,6 +983,10 @@ void MyMesh::onFloodQueued(const mesh::Packet* packet, uint8_t priority, uint32_
   // Track floods WE ORIGINATE (not just forwards) so that if no repeater is heard
   // relaying them within the confirm window, we retransmit up to flood_max_retries times.
   // (Adverts and PATH packets are excluded in trackFloodForward(), for forwards too.)
+  // Trace probes are not tracked: a retry is the very same packet, which every relay that
+  // saw the first copy drops, and the trace already sends several distinct probes. Leaving
+  // them out also keeps a measurement from feeding the retry stats and the leaf heuristic.
+  if (isPendingTraceProbe(packet, true)) return;
   // Synthesise a DispatcherAction that trackFloodForward() expects:
   //   bits[31:24] = priority + 1   (slot.priority = (action>>24)-1)
   //   bits[23:0]  = initial delay  (base_delay for next_retry_at calculation)
@@ -1281,6 +1739,7 @@ void MyMesh::logRx(mesh::Packet *pkt, int len, float score) {
 
 void MyMesh::logTx(mesh::Packet *pkt, int len) {
   markFloodSent(pkt);
+  noteTraceTx(pkt, true);
 #ifdef WITH_BRIDGE
   if (_prefs.bridge_pkt_src == 0) {
     bridge.sendPacket(pkt);
@@ -1306,6 +1765,8 @@ void MyMesh::logTx(mesh::Packet *pkt, int len) {
 }
 
 void MyMesh::logTxFail(mesh::Packet *pkt, int len) {
+  noteTraceTx(pkt, false);
+
   if (_logging) {
     File f = openAppend(PACKET_LOG_FILE);
     if (f) {
@@ -1412,20 +1873,36 @@ void MyMesh::onAnonDataRecv(mesh::Packet *packet, const uint8_t *secret, const m
 
 int MyMesh::searchPeersByHash(const uint8_t *hash) {
   int n = 0;
+  bool tracing = pending_trace.session_active && pending_trace.phase == TRACE_PHASE_PROBE;
+  bool target_is_in_acl = false;
   for (int i = 0; i < acl.getNumClients(); i++) {
-    if (acl.getClientByIdx(i)->id.isHashMatch(hash)) {
+    if (tracing && acl.getClientByIdx(i)->id.matches(pending_trace.target)) {
+      target_is_in_acl = true;
+    }
+    if (acl.getClientByIdx(i)->id.isHashMatch(hash) && n < MAX_CLIENTS) {
       matching_peer_indexes[n++] = i; // store the INDEXES of matching contacts (for subsequent 'peer' methods)
     }
+  }
+
+  // While probing, the trace target is a peer even when it is not in the ACL: its full
+  // public key is enough to derive the ECDH secret, without adding (or evicting) an ACL
+  // entry. The target independently applies its own ACL/guest login policy.
+  if (tracing && !target_is_in_acl && pending_trace.target.isHashMatch(hash) && n < MAX_CLIENTS + 1) {
+    matching_peer_indexes[n++] = TRACE_TRANSIENT_PEER_INDEX;
   }
   return n;
 }
 
 void MyMesh::getPeerSharedSecret(uint8_t *dest_secret, int peer_idx) {
   int i = matching_peer_indexes[peer_idx];
-  if (i >= 0 && i < acl.getNumClients()) {
+  if (i == TRACE_TRANSIENT_PEER_INDEX && pending_trace.session_active
+      && pending_trace.phase == TRACE_PHASE_PROBE) {
+    memcpy(dest_secret, pending_trace.target_secret, PUB_KEY_SIZE);
+  } else if (i >= 0 && i < acl.getNumClients()) {
     // lookup pre-calculated shared_secret
     memcpy(dest_secret, acl.getClientByIdx(i)->shared_secret, PUB_KEY_SIZE);
   } else {
+    memset(dest_secret, 0, PUB_KEY_SIZE);
     MESH_DEBUG_PRINTLN("getPeerSharedSecret: Invalid peer idx: %d", i);
   }
 }
@@ -1597,16 +2074,57 @@ bool MyMesh::onPeerPathRecv(mesh::Packet *packet, int sender_idx, const uint8_t 
                             uint8_t path_len, uint8_t extra_type, uint8_t *extra, uint8_t extra_len) {
   // TODO: prevent replay attacks
   int i = matching_peer_indexes[sender_idx];
+  bool tracing = pending_trace.session_active && pending_trace.phase == TRACE_PHASE_PROBE;
+  ClientInfo* client = NULL;
+  bool from_trace_target;
 
-  if (i >= 0 && i < acl.getNumClients()) { // get from our known_clients table (sender SHOULD already be known in this context)
+  if (i == TRACE_TRANSIENT_PEER_INDEX && tracing) {
+    from_trace_target = true;   // only the target's own secret decrypts as the transient peer
+  } else if (i >= 0 && i < acl.getNumClients()) { // get from our known_clients table (sender SHOULD already be known in this context)
     MESH_DEBUG_PRINTLN("PATH to client, path_len=%d", (uint32_t)path_len);
-    auto client = acl.getClientByIdx(i);
+    client = acl.getClientByIdx(i);
+    from_trace_target = tracing && client->id.matches(pending_trace.target);
 
     // store a copy of path, for sendDirect()
     client->out_path_len = mesh::Packet::copyPath(client->out_path, path, path_len);
     client->last_activity = getRTCClock()->getCurrentTime();
   } else {
     MESH_DEBUG_PRINTLN("onPeerPathRecv: invalid peer idx: %d", i);
+    return false;
+  }
+
+  if (from_trace_target && packet->isRouteFlood() && extra_type == PAYLOAD_TYPE_RESPONSE) {
+    // A login response is authenticated by the PATH ECDH/MAC, but unlike a telemetry response
+    // it does not reflect our request timestamp. Recognize both the current response layout
+    // and the old "OK" marker, then consume the oldest outstanding login probe. The route is
+    // still exact; only a per-probe RTT would be ambiguous, so trace does not report one.
+    // The official companion keys only on byte 4. Older targets used byte 5 for a non-zero
+    // keep-alive interval, so it must not be constrained here.
+    bool login_ok = extra_len >= 5 && extra[4] == RESP_SERVER_LOGIN_OK;
+    bool legacy_login_ok = extra_len >= 6 && extra[4] == 'O' && extra[5] == 'K';
+    if (login_ok || legacy_login_ok) {
+      uint8_t response_hash[MAX_HASH_SIZE];
+      packet->calculatePacketHash(response_hash);
+      for (uint8_t j = 0; j < pending_trace.sent_count; j++) {
+        if (pending_trace.sent[j].response_seen
+            && memcmp(pending_trace.sent[j].response_hash, response_hash, MAX_HASH_SIZE) == 0) {
+          return false;   // the same response again (seen-table eviction)
+        }
+      }
+      for (uint8_t j = 0; j < pending_trace.sent_count; j++) {
+        TraceProbeRec& rec = pending_trace.sent[j];
+        if (rec.active && rec.transmitted && !millisHasNowPassed(rec.expires_at)) {
+          memcpy(rec.response_hash, response_hash, MAX_HASH_SIZE);
+          rec.response_seen = true;
+          rec.active = false;   // one useful PATH per unique login flood
+          recordTraceResponse(packet, path, path_len);
+          // Mesh now sends the standard reciprocal PATH, directly along the outward path:
+          // it restores the target's route to us, which its flood login handling invalidated.
+          return true;
+        }
+      }
+      return false;   // stale login response: no probe is waiting for one
+    }
   }
 
   // NOTE: no reciprocal path send!!
@@ -1715,6 +2233,7 @@ MyMesh::MyMesh(mesh::MainBoard &board, mesh::Radio &radio, mesh::MillisecondCloc
   active_cli_client = NULL;
   active_cli_path_hash_size = PATH_HASH_SIZE;
   memset(&pending_ping, 0, sizeof(pending_ping));
+  memset(&pending_trace, 0, sizeof(pending_trace));
   _local_reply_sink = NULL;
   clearFloodRetryState();
   recv_pkt_region = NULL;
@@ -2174,11 +2693,35 @@ void MyMesh::handleCommand(uint32_t sender_timestamp, char *command, char *reply
     } else {
       mesh::Identity target;
       bool reply_remote = sender_timestamp != 0 && active_cli_client != NULL;
-      if (resolvePingTarget(arg, target, reply) &&
+      if (resolveNodeTarget(arg, target, reply, false) &&
           startPingSession(target, (uint16_t)count, reply_remote, cli_prefix, reply)) {
         // never blocks: per-ping lines and the summary follow asynchronously from loop(),
         // to the local console or to the remote requester
         reply_start[0] = 0;
+      }
+    }
+  } else if (strcmp(command, "trace") == 0 || memcmp(command, "trace ", 6) == 0) {
+    char* arg = command + 5;
+    while (*arg == ' ') arg++;
+    char* end = arg + strlen(arg);
+    while (end > arg && end[-1] == ' ') *--end = 0;   // trailing spaces
+
+    if (*arg == 0) {
+      strcpy(reply, "Usage: trace <pubkey|prefix> | trace stop");
+    } else if (strcmp(arg, "stop") == 0 || strcmp(arg, "cancel") == 0) {
+      if (pending_trace.session_active) {
+        stopTraceSession();   // local or remote session alike
+        strcpy(reply, "OK - trace stopped");
+      } else {
+        strcpy(reply, "Err - no trace in progress");
+      }
+    } else {
+      mesh::Identity target;
+      bool reply_remote = sender_timestamp != 0 && active_cli_client != NULL;
+      // never blocks: 'reply' gets the start line, and the probes, the routes and the
+      // summary follow asynchronously from loop(), to the local console or the requester
+      if (resolveNodeTarget(arg, target, reply, true)) {
+        startTraceSession(target, reply_remote, cli_prefix, reply);
       }
     }
   } else if (memcmp(command, "set flood.maxretry ", 19) == 0) {
@@ -2235,6 +2778,11 @@ void MyMesh::loop() {
         pending_ping.next_pending = true;
       }
     }
+  }
+
+  // drive an in-progress trace session (local or remote, both asynchronous)
+  if (pending_trace.session_active) {
+    driveTrace();
   }
 
   if (next_flood_advert && millisHasNowPassed(next_flood_advert)) {
@@ -2326,6 +2874,8 @@ bool MyMesh::hasPendingWork() const {
   // a ping session is paced (PING_INTERVAL_MILLIS) and timed out (PING_TIMEOUT_MILLIS)
   // from loop(): sleeping in between would stretch both
   if (pending_ping.session_active) return true;
+  // likewise a trace: its probes are paced, and their replies collected, from loop()
+  if (pending_trace.session_active) return true;
 #if ENABLE_FLOOD_CONDITIONAL_RETRY == 1
   // A retry that is still due must not be slept through. At the edge of the mesh
   // (leaf) nothing will be retransmitted, and a relay heard wakes the radio anyway.
