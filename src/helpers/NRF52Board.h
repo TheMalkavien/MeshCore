@@ -6,6 +6,10 @@
 
 #if defined(NRF52_PLATFORM)
 
+#ifdef MESH_LORA_OTA
+#include <helpers/nrf52/NRF52OTA.h>
+#endif
+
 #ifdef NRF52_POWER_MANAGEMENT
 // Shutdown Reason Codes (stored in GPREGRET before SYSTEMOFF)
 #define SHUTDOWN_REASON_NONE          0x00
@@ -32,6 +36,19 @@ private:
 protected:
   uint8_t startup_reason;
   char *ota_name;
+#ifdef MESH_LORA_OTA
+  NRF52OTAController ota;
+
+  // Asked at boot, only when a mesh OTA image is waiting to be applied: is the
+  // supply good enough to erase and rewrite the whole app region (~20 s during
+  // which a brown-out leaves the node in its bootloader, i.e. USB DFU)?
+  // Return false with a short reason in 'cause' to postpone the apply to a
+  // later boot. The default measures the battery through getBattMilliVolts()
+  // against NRF52_OTA_MIN_BATT_MV; a board whose battery sense needs setting
+  // up first (enable pin, external gauge) overrides this. Runs as the first
+  // thing in begin(): no SoftDevice, no pin has been configured yet.
+  virtual bool isOTAApplyPowerSafe(char cause[], size_t cause_len);
+#endif
 
 #ifdef NRF52_POWER_MANAGEMENT
   void pwrmgtInit();
@@ -54,6 +71,24 @@ public:
   virtual void powerOff() override;
   virtual bool getBootloaderVersion(char* version, size_t max_len) override;
   virtual bool startOTAUpdate(const char *id, char reply[]) override;
+#ifdef MESH_LORA_OTA
+  bool handleOTACommand(const char* command, char reply[]) override {
+    return ota.handleCommand(command, reply);
+  }
+  bool handleOTABinaryCommand(uint8_t opcode, const uint8_t* payload, size_t payload_len, char reply[]) override {
+    return ota.handleBinaryCommand(opcode, payload, payload_len, reply);
+  }
+  // Unlike the ESP32 and RP2040 boards this does not gate sleep(): nRF52 sleep
+  // is a plain event wait that any radio interrupt wakes, so it costs the OTA
+  // transfer nothing. The mesh still uses it to suspend the periodic AGC reset
+  // and shorten CAD backoff while a session is running.
+  bool isOTASessionActive() const override { return ota.isSleepInhibited(); }
+  // Housekeeping for the OTA controller (expires an abandoned session), run
+  // from the firmware's main loop. A variant that overrides loop() itself has
+  // to call tickOTA() too if it is ever built with MESH_LORA_OTA.
+  void tickOTA() { ota.tick(); }
+  void loop() override { tickOTA(); }
+#endif
   virtual void sleep(uint32_t secs) override;
   virtual void loop() override;
   bool isExternalPowered() override;

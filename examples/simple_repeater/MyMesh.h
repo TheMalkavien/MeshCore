@@ -248,6 +248,20 @@ class MyMesh : public mesh::Mesh, public CommonCLICallbacks {
   PendingTrace pending_trace;
   CayenneLPP telemetry;
   unsigned long set_radio_at, revert_radio_at;
+  bool temp_radio_for_ota;
+  unsigned long temp_radio_ota_quiet_since;   // last OTA traffic on a 'tempradio ...,ota' preset; 0 = not watching
+  void noteOtaTraffic();
+  // A 'tempradio' preset is in effect right now (switched to, not yet reverted).
+  bool tempRadioApplied() const { return revert_radio_at != 0 && set_radio_at == 0; }
+  // The aggressive OTA channel settings only apply off the shared mesh channel.
+  bool otaOwnsChannel() const;
+  // Admin that opened the running OTA session, by public key: a ClientInfo
+  // pointer would not survive an ACL change, the key survives a re-login.
+  bool ota_owner_known;
+  uint8_t ota_owner_key[PUB_KEY_SIZE];
+  bool isOtaBusyFor(const ClientInfo* client) const;
+  void noteOtaSessionOpened(const ClientInfo* client, uint32_t start_timestamp);
+  ClientInfo* cli_client;   // radio sender of the CLI command being handled; NULL on the serial console
   float pending_freq;
   float pending_bw;
   uint8_t pending_sf;
@@ -346,9 +360,9 @@ protected:
   bool getCADEnabled() const override {
     return _prefs.cad_enabled;
   }
-  int getAGCResetInterval() const override {
-    return ((int)_prefs.agc_reset_interval) * 4000;   // milliseconds
-  }
+  int getAGCResetInterval() const override;      // defined in .cpp: suspended during OTA
+  uint32_t getCADFailRetryDelay() const override;
+  uint32_t getCADFailMaxDuration() const override;
   uint8_t getExtraAckTransmitCount() const override {
     return _prefs.multi_acks;
   }
@@ -406,6 +420,7 @@ public:
 
   // CommonCLICallbacks
   void applyTempRadioParams(float freq, float bw, uint8_t sf, uint8_t cr, int timeout_mins) override;
+  void setTempRadioForOta(bool for_ota) override { temp_radio_for_ota = for_ota; }
   bool formatFileSystem() override;
   void sendSelfAdvertisement(int delay_millis, bool flood) override;
   void updateAdvertTimer() override;

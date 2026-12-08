@@ -6,6 +6,10 @@
 #include <nrf_soc.h>
 #include <nrf_wdt.h>
 
+#ifdef MESH_LORA_OTA
+#include <helpers/nrf52/NRF52OTAApply.h>
+#endif
+
 #ifdef USE_CC310_HW_CRYPTO
 #include <Adafruit_nRFCrypto.h>
 #endif
@@ -44,7 +48,76 @@ static void disconnect_callback(uint16_t conn_handle, uint8_t reason) {
   MESH_DEBUG_PRINTLN("BLE client disconnected");
 }
 
+#ifdef MESH_LORA_OTA
+// Lowest battery voltage at which a staged mesh OTA image is applied. 0 turns
+// the check off.
+//
+// Why 3500 mV: the reading is taken at boot with the radio and its PA still
+// off, so it is close to the cell's resting voltage, and a Li-ion cell resting
+// at 3.5 V is in the last ~10% of its charge, where the curve falls off a
+// cliff. The apply itself draws little (CPU + NVMC, a few mA for ~20 s), so it
+// is not the load that is feared but a cell about to hit its protection
+// cut-off, or a regulator about to drop out, at the one moment the node cannot
+// afford it. 3500 also sits 200 mV above the highest boot lock-out used by the
+// variants (3300 mV), which covers the ADC/divider tolerance (~3%): an apply
+// is never started on a battery the boot protection would refuse right after.
+// Waiting costs nothing - the image stays staged and armed. Lower it with
+// -D NRF52_OTA_MIN_BATT_MV=<mV> for other chemistries (a LiFePO4 cell rests
+// around 3.2-3.3 V and would never pass the default).
+#ifndef NRF52_OTA_MIN_BATT_MV
+  #define NRF52_OTA_MIN_BATT_MV 3500
+#endif
+
+// Below this a reading is not a battery: floating sense pin, no divider, or a
+// board whose getBattMilliVolts() returns 0. Same floor as checkBootVoltage().
+#ifndef NRF52_OTA_BATT_VALID_MV
+  #define NRF52_OTA_BATT_VALID_MV 1000
+#endif
+
+bool NRF52Board::isOTAApplyPowerSafe(char cause[], size_t cause_len) {
+#if NRF52_OTA_MIN_BATT_MV > 0
+  // On USB the battery is not what keeps the node alive (and with the charger
+  // running, its voltage says little about its charge anyway).
+  if (isExternalPowered()) return true;
+
+  // analogRead() needs nothing set up beforehand on the nRF52 (the SAADC is
+  // configured per conversion, and an analog input does not go through the
+  // pin's digital configuration), which is what makes this usable this early.
+  // The first burst after power-up charges the sampling capacitor through the
+  // divider and can read low: throw it away.
+  getBattMilliVolts();
+  uint16_t mv = getBattMilliVolts();
+
+  // No usable measurement: apply. Refusing would leave boards without battery
+  // sensing unable to update at all.
+  if (mv < NRF52_OTA_BATT_VALID_MV) return true;
+
+  if (mv < NRF52_OTA_MIN_BATT_MV) {
+    snprintf(cause, cause_len, "battery %u mV < %u mV",
+             (unsigned int) mv, (unsigned int) NRF52_OTA_MIN_BATT_MV);
+    return false;
+  }
+#else
+  (void) cause;
+  (void) cause_len;
+#endif
+  return true;
+}
+#endif
+
 void NRF52Board::begin() {
+#ifdef MESH_LORA_OTA
+  // First thing at boot, before the SoftDevice is enabled and before any
+  // peripheral is brought up: if a mesh OTA image is armed, passes
+  // verification and the battery can take it, this rewrites the app region
+  // and resets into it, so it does not return. On a low battery it returns
+  // with the image still armed, to be applied at a later boot.
+  // See helpers/nrf52/NRF52OTAApply.cpp.
+  nrf52OtaApplyPending([](void *self, char cause[], size_t cause_len) {
+    return ((NRF52Board *) self)->isOTAApplyPowerSafe(cause, cause_len);
+  }, this);
+#endif
+
   startup_reason = BD_STARTUP_NORMAL;
 
   // init watchdog timer
@@ -448,6 +521,16 @@ bool NRF52Board::getBootloaderVersion(char* out, size_t max_len) {
     return false;
 }
 
+#ifdef MESH_LORA_OTA
+// 'start ota' arms a mesh OTA session over LoRa instead of advertising BLE DFU.
+// The bootloader stays reachable (double-tap reset), and it is also where the
+// node ends up if an apply is interrupted - which, with the stock Adafruit
+// bootloader, means recovery over USB (serial DFU / UF2); BLE DFU only if the
+// bootloader was built with it.
+bool NRF52Board::startOTAUpdate(const char *id, char reply[]) {
+  return ota.startSession(id, reply);
+}
+#else
 static SoftwareTimer gdfu_reset_timer;
 static void gdfu_reset_cb(TimerHandle_t) { enterOTADfu(); }
 
@@ -515,4 +598,6 @@ bool NRF52Board::startOTAUpdate(const char *id, char reply[]) {
 
   return true;
 }
+#endif  // MESH_LORA_OTA
+
 #endif
