@@ -232,7 +232,7 @@ private:
   bool _cli_rescue;
   bool send_unscoped;   // force un-scoped flood (instead of using send_scope)
   char cli_command[80];
-  char reply_buf[166];
+  char reply_buf[CLI_PREFIX_MAX_LEN + 161];   // reflected CLI prefix + 160-byte reply text + NUL
   uint8_t app_target_ver;
   uint8_t *sign_data;
   uint32_t sign_data_len;
@@ -242,6 +242,8 @@ private:
 
   uint8_t cmd_frame[MAX_FRAME_SIZE + 1];
   uint8_t out_frame[MAX_FRAME_SIZE + 1];
+  // RX_LOG pushes a full raw RF packet; it must not be capped at MAX_FRAME_SIZE.
+  uint8_t rx_log_frame[MAX_TRANS_UNIT + 3];
   CayenneLPP telemetry;
 
   struct Frame {
