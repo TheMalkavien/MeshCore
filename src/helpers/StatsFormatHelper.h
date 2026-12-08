@@ -8,13 +8,15 @@ public:
                              mesh::MainBoard& board, 
                              mesh::MillisecondClock& ms, 
                              uint16_t err_flags,
+                             uint32_t n_tx_start_fails,
                              mesh::PacketManager* mgr) {
     sprintf(reply, 
-      "{\"battery_mv\":%u,\"uptime_secs\":%u,\"errors\":%u,\"queue_len\":%u}",
+      "{\"battery_mv\":%u,\"uptime_secs\":%u,\"errors\":%u,\"queue_len\":%u,\"tx_fails\":%u}",
       board.getBattMilliVolts(),
       ms.getMillis() / 1000,
       err_flags,
-      mgr->getOutboundTotal()
+      mgr->getOutboundTotal(),
+      n_tx_start_fails    // new fields go last: some parsers of this reply are positional
     );
   }
 
