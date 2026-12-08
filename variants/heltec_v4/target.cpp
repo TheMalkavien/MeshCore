@@ -17,7 +17,12 @@ AutoDiscoverRTCClock rtc_clock(fallback_clock);
 
 #if ENV_INCLUDE_GPS
   #include <helpers/sensors/MicroNMEALocationProvider.h>
-  NmeaGpsDriver gps_driver(Serial1);
+  #if defined(HELTEC_V4_LOW_POWER_PROFILE)
+    #include "HeltecV4GpsDriver.h"
+    HeltecV4GpsDriver gps_driver(Serial1);   // standby between fixes instead of a power cycle
+  #else
+    NmeaGpsDriver gps_driver(Serial1);
+  #endif
   MicroNMEALocationProvider nmea(gps_driver, &rtc_clock);
   EnvironmentSensorManager sensors = EnvironmentSensorManager(nmea);
 #else
@@ -25,8 +30,13 @@ AutoDiscoverRTCClock rtc_clock(fallback_clock);
 #endif
 
 #ifdef DISPLAY_CLASS
-  DISPLAY_CLASS display(NULL);
-  MomentaryButton user_btn(PIN_USER_BTN, 1000, true);
+  #if defined(HELTEC_V4_LOW_POWER_PROFILE)
+    DISPLAY_CLASS display(&(board.periph_power));   // VEXT is cut while the panel is off
+    MomentaryButton user_btn(PIN_USER_BTN, 1000, true, true);   // active-low on GPIO0, internal pull-up
+  #else
+    DISPLAY_CLASS display(NULL);
+    MomentaryButton user_btn(PIN_USER_BTN, 1000, true);
+  #endif
   UITask ui_task(&board, &display);
 #endif
 

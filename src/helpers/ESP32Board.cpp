@@ -24,8 +24,29 @@ bool ESP32Board::startOTAUpdate(const char* id, char reply[]) {
 
 #include <SPIFFS.h>
 
+#if defined(EVENT_DRIVEN_LOOP) && defined(CONFIG_PM_ENABLE)
+#include <esp_pm.h>
+
+// The event-driven profiles rely on automatic light sleep rather than on
+// ESP32Board::sleep(), so inhibit_sleep alone does not keep the Wi-Fi AP and
+// AsyncTCP awake. Held until the reboot that ends the OTA.
+static void holdNoLightSleepForOTA() {
+  static esp_pm_lock_handle_t lock = nullptr;
+  static bool held = false;
+  if (held) return;
+  if (lock == nullptr &&
+      esp_pm_lock_create(ESP_PM_NO_LIGHT_SLEEP, 0, "meshcore_ota", &lock) != ESP_OK) {
+    return;
+  }
+  held = esp_pm_lock_acquire(lock) == ESP_OK;
+}
+#endif
+
 bool ESP32Board::startOTAUpdate(const char* id, char reply[]) {
   inhibit_sleep = true;   // prevent sleep during OTA
+#if defined(EVENT_DRIVEN_LOOP) && defined(CONFIG_PM_ENABLE)
+  holdNoLightSleepForOTA();
+#endif
   WiFi.softAP("MeshCore-OTA", NULL);
 
   sprintf(reply, "Started: http://%s/update", WiFi.softAPIP().toString().c_str());
@@ -62,7 +83,7 @@ void ESP32Board::powerOff() {
   enterDeepSleep(0); // Do not wakeup
 }
 
-void ESP32Board::enterDeepSleep(uint32_t secs) {
+void ESP32Board::enterDeepSleep(uint32_t secs, int wake_pin, int wake_level) {
 #ifdef MESH_LORA_OTA
   // Waking from deep sleep is a reset, and a reset is how an unconfirmed image
   // gets rolled back (or, on the bootloader's deep-sleep fast path, how its
@@ -94,7 +115,7 @@ void ESP32Board::enterDeepSleep(uint32_t secs) {
 
   // Power off GPS if any
   if (sensors.getLocationProvider() != NULL) {
-    sensors.getLocationProvider()->stop();
+    sensors.getLocationProvider()->prepareForDeepSleep();   // stop(), unless the provider overrides it
   }
 
   // Flush serial buffers
@@ -104,6 +125,21 @@ void ESP32Board::enterDeepSleep(uint32_t secs) {
   // Clear stale wakeup sources to avoid ghost wakeup
   // This is required when Power Management and automatic lightsleep are enabled
   esp_sleep_disable_wakeup_source(ESP_SLEEP_WAKEUP_ALL);
+
+  if (wake_pin >= 0 && rtc_gpio_is_valid_gpio((gpio_num_t)wake_pin)) {
+    // Optional EXT0 wake on a button. Not used unless a board asks for it:
+    // the default stays a deep sleep that only a reset ends.
+    esp_sleep_pd_config(ESP_PD_DOMAIN_RTC_PERIPH, ESP_PD_OPTION_ON);
+    rtc_gpio_set_direction((gpio_num_t)wake_pin, RTC_GPIO_MODE_INPUT_ONLY);
+    if (wake_level == LOW) {
+      rtc_gpio_pullup_en((gpio_num_t)wake_pin);
+      rtc_gpio_pulldown_dis((gpio_num_t)wake_pin);
+    } else {
+      rtc_gpio_pulldown_en((gpio_num_t)wake_pin);
+      rtc_gpio_pullup_dis((gpio_num_t)wake_pin);
+    }
+    (void)esp_sleep_enable_ext0_wakeup((gpio_num_t)wake_pin, wake_level == LOW ? 0 : 1);
+  }
 
   if (secs > 0) {
     esp_sleep_enable_timer_wakeup(secs * 1000000ULL);

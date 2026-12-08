@@ -12,6 +12,21 @@
 #endif
 #define BOOT_SCREEN_MILLIS   3000   // 3 seconds
 
+// Refresh periods. A low-power build may stretch them from its build flags; the
+// defaults are the values that used to be hard-coded.
+#ifndef UI_SENSORS_REFRESH_MILLIS
+  #define UI_SENSORS_REFRESH_MILLIS 5000
+#endif
+#ifndef UI_HOME_REFRESH_MILLIS
+  #define UI_HOME_REFRESH_MILLIS 5000
+#endif
+#ifndef UI_MSG_PREVIEW_REFRESH_MILLIS
+  #define UI_MSG_PREVIEW_REFRESH_MILLIS 1000
+#endif
+#ifndef UI_BATT_CHECK_MILLIS
+  #define UI_BATT_CHECK_MILLIS 8000
+#endif
+
 #ifdef PIN_STATUS_LED
 #define LED_ON_MILLIS     20
 #define LED_ON_MSG_MILLIS 200
@@ -247,7 +262,7 @@ class HomeScreen : public UIScreen {
       if (display.isEink()) // preserve eink displays
         next_sensors_refresh = millis() + 60000; // refresh sensor values every 1 min
       else
-        next_sensors_refresh = millis() + 5000; // refresh sensor values every 5 sec
+        next_sensors_refresh = millis() + UI_SENSORS_REFRESH_MILLIS; // refresh sensor values every 5 sec
     }
   }
 
@@ -687,7 +702,7 @@ public:
       }
 #endif
     }
-    return 5000;   // next render after 5000 ms
+    return UI_HOME_REFRESH_MILLIS;   // next render after 5000 ms
   }
 
   bool handleInput(char c) override {
@@ -839,7 +854,7 @@ public:
     display.translateUTF8ToBlocks(filtered_msg, p->msg, sizeof(filtered_msg));
     display.printWordWrap(filtered_msg, display.width());
 
-    return display.isEink() ? 10000 : 1000; // 10 s for eink
+    return display.isEink() ? 10000 : UI_MSG_PREVIEW_REFRESH_MILLIS; // 10 s for eink
   }
 
   bool handleInput(char c) override {
@@ -1281,7 +1296,7 @@ void UITask::loop() {
         shutdown();
       }
     }
-    next_batt_chck = millis() + 8000;
+    next_batt_chck = millis() + UI_BATT_CHECK_MILLIS;
   }
 #endif
 }

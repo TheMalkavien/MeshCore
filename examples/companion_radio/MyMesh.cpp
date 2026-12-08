@@ -916,7 +916,11 @@ MyMesh::MyMesh(mesh::Radio &radio, mesh::RNG &rng, mesh::RTCClock &rtc, SimpleMe
   _prefs.tx_power_dbm = LORA_TX_POWER;
   _prefs.gps_enabled = 0;       // GPS disabled by default
   _prefs.gps_interval = 0;      // No automatic GPS updates by default
+#ifdef RADIO_FEM_RXGAIN_DEFAULT
+  _prefs.radio_fem_rxgain = RADIO_FEM_RXGAIN_DEFAULT ? 1 : 0;   // only a default: a stored fem_rxgain wins
+#else
   _prefs.radio_fem_rxgain = 1;
+#endif
 #ifdef RADIO_FEM_TXGAIN
   _prefs.radio_fem_txgain = RADIO_FEM_TXGAIN;   // board-specific default for PA
 #else

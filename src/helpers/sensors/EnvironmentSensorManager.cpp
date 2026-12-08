@@ -2,6 +2,27 @@
 
 #include <Wire.h>
 
+#if ENV_INCLUDE_GPS && defined(EVENT_DRIVEN_LOOP) && defined(ESP_PLATFORM) && defined(CONFIG_PM_ENABLE)
+#include <esp_pm.h>
+#define GPS_HOLDS_NO_LIGHT_SLEEP 1
+
+// While the receiver streams NMEA, automatic light sleep would stall the UART and
+// drop sentences, so hold a no-light-sleep lock exactly as long as it is active.
+static void holdNoLightSleepForGps(bool hold) {
+  static esp_pm_lock_handle_t lock = nullptr;
+  static bool held = false;
+  if (hold == held) return;
+  if (lock == nullptr &&
+      esp_pm_lock_create(ESP_PM_NO_LIGHT_SLEEP, 0, "gps_fix", &lock) != ESP_OK) {
+    MESH_DEBUG_PRINTLN("GPS PM lock create failed");
+    return;
+  }
+  if ((hold ? esp_pm_lock_acquire(lock) : esp_pm_lock_release(lock)) == ESP_OK) {
+    held = hold;
+  }
+}
+#endif
+
 #if ENV_PIN_SDA && ENV_PIN_SCL
 #define TELEM_WIRE &Wire1  // Use Wire1 as the I2C bus for Environment Sensors
 #else
@@ -793,6 +814,9 @@ void EnvironmentSensorManager::loop() {
   #if ENV_INCLUDE_GPS
   static unsigned long next_gps_update = 0;
   _location->loop();
+  #ifdef GPS_HOLDS_NO_LIGHT_SLEEP
+  holdNoLightSleepForGps(_location->isActive());
+  #endif
   if ((long)(millis() - next_gps_update) > 0) {
 
     if (_location->isGpsOn() && _location->hasValidFix()) {
