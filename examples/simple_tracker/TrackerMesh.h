@@ -23,6 +23,7 @@ private:
   enum {
     GROUP_NAME_SIZE = 24,
     GROUP_PSK_SIZE = 56,
+    GROUP_REGION_SIZE = 32,   // RegionEntry::name (31) + NUL
   };
 
   // /tracker.cfg layout. The V1 part is frozen; newer versions only append fields after it,
@@ -46,6 +47,11 @@ private:
     uint8_t reserved3[3];
   };
 
+  struct TrackerConfigV3 {
+    TrackerConfigV2 v2;
+    char group_region[GROUP_REGION_SIZE];   // 'tracker group.region': "" = node default scope
+  };
+
   struct GPSState {
     LocationProvider* location = NULL;
     bool has_provider = false;
@@ -63,7 +69,7 @@ private:
   };
 
   static const uint32_t TRACKER_CONFIG_MAGIC = 0x544B5231UL;
-  static const uint16_t TRACKER_CONFIG_VERSION = 2;
+  static const uint16_t TRACKER_CONFIG_VERSION = 3;
 
   uint32_t _interval_secs = TRACKER_DEFAULT_INTERVAL_SECS;
   uint32_t _gps_timeout_secs = TRACKER_DEFAULT_GPS_TIMEOUT_SECS;
@@ -81,6 +87,7 @@ private:
   uint16_t _dropped_reports = 0;   // reports not sent: too long for a packet, or no packet free
   char _group_name[GROUP_NAME_SIZE] = TRACKER_DEFAULT_GROUP_NAME;
   char _group_psk[GROUP_PSK_SIZE] = TRACKER_DEFAULT_GROUP_PSK;
+  char _group_region[GROUP_REGION_SIZE] = TRACKER_DEFAULT_GROUP_REGION;   // "" = node default scope, "*" = none
   bool _ignore_external_power = false;
   bool _external_power_paused = false;
   bool _tracking_in_progress = false;
@@ -123,6 +130,8 @@ private:
   static bool isPublicChannelSecret(const uint8_t* secret, int len);
   bool decodeGroupSecret(const char* input, uint8_t* out_secret, int& out_len, char* canonical_b64, size_t canonical_b64_len);
   bool configureGroupChannel(const char* key_input, char* canonical_b64 = NULL, size_t canonical_b64_len = 0);
+  bool resolveGroupScope(const char* region, TransportKey& dest);
+  const char* groupRegionLabel() const;
 
   void sendTrackerFixJson(float lat, float lon, float alt, int sats, bool speed_ok, float speed_kmh, bool course_ok, float course_deg, bool cached, uint32_t cached_age_secs, uint32_t fix_secs);
   void sendTrackerEventJson(const char* event_name, const char* reason = NULL);

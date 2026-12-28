@@ -1,6 +1,7 @@
 #include "TrackerMesh.h"
 
 #include <base64.hpp>
+#include <SHA256.h>
 #include <limits.h>
 #include <math.h>
 
@@ -459,10 +460,12 @@ bool TrackerMesh::persistTrackerConfig() {
     return false;
   }
 
-  TrackerConfigV2 file_cfg;
-  memset(&file_cfg, 0, sizeof(file_cfg));
+  TrackerConfigV3 file_v3;
+  memset(&file_v3, 0, sizeof(file_v3));
+  TrackerConfigV2& file_cfg = file_v3.v2;
   TrackerConfigV1& cfg = file_cfg.v1;
   file_cfg.ignore_external_power = _ignore_external_power ? 1 : 0;
+  StrHelper::strncpy(file_v3.group_region, _group_region, sizeof(file_v3.group_region));
   cfg.magic = TRACKER_CONFIG_MAGIC;
   cfg.version = TRACKER_CONFIG_VERSION;
   cfg.interval_secs = _interval_secs;
@@ -482,10 +485,10 @@ bool TrackerMesh::persistTrackerConfig() {
     return false;
   }
 
-  size_t written = file.write((const uint8_t*)&file_cfg, sizeof(file_cfg));
+  size_t written = file.write((const uint8_t*)&file_v3, sizeof(file_v3));
   file.close();
-  if (written != sizeof(file_cfg)) {
-    TRACKER_DBG("config save failed: short write (%u/%u)", (unsigned)written, (unsigned)sizeof(file_cfg));
+  if (written != sizeof(file_v3)) {
+    TRACKER_DBG("config save failed: short write (%u/%u)", (unsigned)written, (unsigned)sizeof(file_v3));
     return false;
   }
 
@@ -504,10 +507,11 @@ bool TrackerMesh::loadTrackerConfig() {
     return false;
   }
 
-  TrackerConfigV2 file_cfg;
-  memset(&file_cfg, 0, sizeof(file_cfg));
-  size_t read_len = file.read((uint8_t*)&file_cfg, sizeof(file_cfg));
+  TrackerConfigV3 file_v3;
+  memset(&file_v3, 0, sizeof(file_v3));
+  size_t read_len = file.read((uint8_t*)&file_v3, sizeof(file_v3));
   file.close();
+  TrackerConfigV2& file_cfg = file_v3.v2;
   TrackerConfigV1& cfg = file_cfg.v1;
   if (read_len < sizeof(TrackerConfigV1)) {
     TRACKER_DBG("config load ignored: size mismatch (%u/%u)", (unsigned)read_len, (unsigned)sizeof(TrackerConfigV1));
@@ -522,9 +526,16 @@ bool TrackerMesh::loadTrackerConfig() {
     TRACKER_DBG("config load ignored: truncated v2 file (%u/%u)", (unsigned)read_len, (unsigned)sizeof(TrackerConfigV2));
     return false;
   }
+  if (cfg.version >= 3 && read_len < sizeof(TrackerConfigV3)) {
+    TRACKER_DBG("config load ignored: truncated v3 file (%u/%u)", (unsigned)read_len, (unsigned)sizeof(TrackerConfigV3));
+    return false;
+  }
 
   // fields added after V1: defaults when the file predates them
   _ignore_external_power = (cfg.version >= 2) ? (file_cfg.ignore_external_power != 0) : false;
+  if (cfg.version >= 3) {
+    StrHelper::strncpy(_group_region, file_v3.group_region, sizeof(_group_region));
+  }
 
   if (cfg.interval_secs >= 30 && cfg.interval_secs <= 86400) {
     _interval_secs = cfg.interval_secs;
@@ -569,13 +580,14 @@ bool TrackerMesh::loadTrackerConfig() {
     }
   }
 
-  TRACKER_DBG("config loaded: interval=%lus timeout=%lus sleep=%s fix=%s min_sats=%u group=%s",
+  TRACKER_DBG("config loaded: interval=%lus timeout=%lus sleep=%s fix=%s min_sats=%u group=%s region=%s",
     (unsigned long)_interval_secs,
     (unsigned long)_gps_timeout_secs,
     _sleep_enabled ? "on" : "off",
     _require_live_fix ? "live" : "cached",
     (unsigned)_min_sats,
-    _group_name);
+    _group_name,
+    groupRegionLabel());
   return true;
 }
 
@@ -706,6 +718,41 @@ bool TrackerMesh::configureGroupChannel(const char* key_input, char* canonical_b
   _group_ready = true;
   TRACKER_DBG("group channel configured (secret_len=%d)", len);
   return true;
+}
+
+// Flood scope of the reports for a 'tracker group.region' value: "" = the node's
+// 'region default', "*" = unscoped (null key), a region of the node's map by name, else a
+// hashtag region, whose key depends only on its name. False when the region cannot be used
+// (unknown private region, or one without a key): the report is then dropped rather than
+// flooded outside the region that was asked for.
+bool TrackerMesh::resolveGroupScope(const char* region, TransportKey& dest) {
+  memset(dest.key, 0, sizeof(dest.key));
+  if (region[0] == 0) {
+    dest = getDefaultScope();
+    return true;
+  }
+  if (strcmp(region, "*") == 0) {
+    return true;
+  }
+
+  RegionEntry* r = getRegionMap().findByName(region);
+  if (r && !r->isWildcard()) {
+    return getRegionMap().getTransportKeysFor(*r, &dest, 1) > 0 && !dest.isNull();
+  }
+  if (region[0] == '$') {
+    return false;
+  }
+
+  char tag[GROUP_REGION_SIZE + 1];
+  snprintf(tag, sizeof(tag), "#%s", region[0] == '#' ? &region[1] : region);
+  SHA256 sha;
+  sha.update(tag, strlen(tag));
+  sha.finalize(dest.key, sizeof(dest.key));
+  return true;
+}
+
+const char* TrackerMesh::groupRegionLabel() const {
+  return _group_region[0] ? _group_region : "default";
 }
 
 void TrackerMesh::sendTrackerFixJson(float lat, float lon, float alt, int sats, bool speed_ok, float speed_kmh, bool course_ok, float course_deg, bool cached, uint32_t cached_age_secs, uint32_t fix_secs) {
@@ -857,19 +904,27 @@ void TrackerMesh::sendGroupText(const char* text) {
     return;
   }
 
+  TransportKey scope;
+  if (!resolveGroupScope(_group_region, scope)) {
+    TRACKER_DBG("group text dropped: region '%s' unusable (unknown private region?)", _group_region);
+    if (_dropped_reports < UINT16_MAX) _dropped_reports++;
+    return;
+  }
+
   auto pkt = createGroupDatagram(PAYLOAD_TYPE_GRP_TXT, _group_channel, data, 5 + text_len);
   if (pkt) {
-    TRACKER_DBG("send group text (psk hash=%02X%02X%02X%02X sender=%s ts=%lu): %s",
+    TRACKER_DBG("send group text (psk hash=%02X%02X%02X%02X region=%s sender=%s ts=%lu): %s",
       _group_channel.hash[0],
       _group_channel.hash[1],
       _group_channel.hash[2],
       _group_channel.hash[3],
+      groupRegionLabel(),
       sender_name,
       (unsigned long)timestamp,
       (char*)&data[5]);
     trackerPeripheralsNotifyTx();
     uint32_t delay_millis = 0;
-    sendFlood(pkt, delay_millis, prefs ? prefs->path_hash_mode + 1 : 1);
+    sendFloodScoped(scope, pkt, delay_millis, prefs ? prefs->path_hash_mode + 1 : 1);
   } else {
     TRACKER_DBG("group packet alloc failed");
     if (_dropped_reports < UINT16_MAX) _dropped_reports++;

@@ -87,6 +87,10 @@ public:
   void sendFloodReply(mesh::Packet* packet, unsigned long delay_millis, uint8_t path_hash_size);
 
 protected:
+  // region scopes, for subclasses that send their own floods (e.g. simple_tracker)
+  RegionMap& getRegionMap() { return region_map; }
+  const TransportKey& getDefaultScope() const { return default_scope; }
+
   // current telemetry data queries
   float getVoltage(uint8_t channel) { return getTelemValue(channel, LPP_VOLTAGE); }
   float getCurrent(uint8_t channel) { return getTelemValue(channel, LPP_CURRENT); }

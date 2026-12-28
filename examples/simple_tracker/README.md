@@ -31,6 +31,18 @@ There is no default channel. Until a private group key is set with `tracker grou
 well-known Public channel is refused. A key can also be given at build time with
 `-D TRACKER_DEFAULT_GROUP_PSK='"<key>"'`.
 
+### Region
+
+Reports are flooded in the region (flood scope) set with `tracker group.region`:
+
+- `default` (the default): the node's own `region default`; unscoped if it has none
+- `*`: always unscoped
+- `name` or `#name`: a hashtag region (its key only depends on its name, the node does not need to know it)
+- `$name`: a private region, which must already be in the node's region map with its key
+
+If a private region later disappears from the map, reports are dropped (counted in `drop=`)
+rather than sent outside it. Build-time default: `-D TRACKER_DEFAULT_GROUP_REGION='"name"'`.
+
 ## Custom commands
 
 - `tracker` or `tracker status`
@@ -39,6 +51,7 @@ well-known Public channel is refused. A key can also be given at build time with
 - `tracker group`
 - `tracker group.name <name>`
 - `tracker group.psk <base64-psk>`
+- `tracker group.region <name|#name|$name|*|default>`
 - `tracker sleep on|off`
 - `tracker extpower`
 - `tracker extpower ignore on|off`

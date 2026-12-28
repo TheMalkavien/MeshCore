@@ -178,6 +178,10 @@ protected:
 public:
   void persistChannels() { _store->saveChannels(this); }
 
+  // Scope for the next group sends only, in place of the app's (NULL = app's scope, a null
+  // key = unscoped). Used by the hybrid tracker around its own sendGroupMessage() calls.
+  void setChannelScopeOverride(const TransportKey* scope) { channel_scope_override = scope; }
+
 #if ENV_INCLUDE_GPS == 1
   void applyGpsPrefs() {
     if (_prefs.gps_interval > 0 &&
@@ -241,6 +245,7 @@ private:
   unsigned long dirty_contacts_expiry;
 
   TransportKey send_scope;
+  const TransportKey* channel_scope_override = NULL;
 
   uint8_t cmd_frame[MAX_FRAME_SIZE + 1];
   uint8_t out_frame[MAX_FRAME_SIZE + 1];

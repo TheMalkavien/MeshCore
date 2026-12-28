@@ -2,6 +2,7 @@
 #include <Mesh.h>
 #include "MyMesh.h"
 #include <limits.h>
+#include <SHA256.h>
 
 #ifndef TRACKER_HYBRID
   #define TRACKER_HYBRID 0
@@ -22,6 +23,11 @@
   #endif
   #ifndef TRACKER_GROUP_PSK
     #define TRACKER_GROUP_PSK ""
+  #endif
+  // Region of the reports ('tracker.region' custom var): "" follows the app's scope, "*" is
+  // unscoped, "name"/"#name" a hashtag region. Private ($) regions are not supported here.
+  #ifndef TRACKER_GROUP_REGION
+    #define TRACKER_GROUP_REGION ""
   #endif
   #ifndef TRACKER_HYBRID_SLEEP_ENABLED
     #define TRACKER_HYBRID_SLEEP_ENABLED 0
@@ -149,6 +155,7 @@ class TrackerHybridTask {
   unsigned long _tracking_started_millis = 0;
   char _group_name[32] = TRACKER_GROUP_NAME;
   char _group_psk[56] = TRACKER_GROUP_PSK;
+  char _region[32] = TRACKER_GROUP_REGION;
 
   bool hasStoredPosition() const {
     const double lat = sensors.node_lat;
@@ -184,6 +191,56 @@ class TrackerHybridTask {
     const uint8_t key[] = {'t', 'r', 'k', 'g', 'p', 's', 'k'};
     uint8_t len = (uint8_t)strnlen(_group_psk, sizeof(_group_psk) - 1);
     store.putBlobByKey(key, sizeof(key), (const uint8_t*)_group_psk, len);
+  }
+
+  // stored as shown ("default" for ""), so an empty blob never stands for a setting
+  void persistRegion() {
+    const uint8_t key[] = {'t', 'r', 'k', 'r', 'g', 'n'};
+    const char* value = getRegion();
+    store.putBlobByKey(key, sizeof(key), (const uint8_t*)value, (uint8_t)strlen(value));
+  }
+
+  void loadPersistedRegion() {
+    const uint8_t key[] = {'t', 'r', 'k', 'r', 'g', 'n'};
+    uint8_t temp[sizeof(_region)] = {0};
+    uint8_t len = store.getBlobByKey(key, sizeof(key), temp);
+    if (len == 0) {
+      return;
+    }
+    temp[(len < sizeof(_region)) ? len : (sizeof(_region) - 1)] = 0;
+    applyRegion((const char*)temp);
+  }
+
+  static bool isValidRegion(const char* region) {
+    if (strcmp(region, "*") == 0) return true;
+    if (region[0] == '$') return false;   // private regions need the region map of a repeater/sensor
+    const char* bare = (region[0] == '#') ? &region[1] : region;
+    return bare[0] != 0 && strlen(region) < sizeof(_region) && strchr(region, ',') == NULL;
+  }
+
+  bool applyRegion(const char* region) {
+    if (!region[0] || strcmp(region, "default") == 0) {
+      _region[0] = 0;
+      return true;
+    }
+    if (!isValidRegion(region)) {
+      return false;
+    }
+    snprintf(_region, sizeof(_region), "%s", region);
+    return true;
+  }
+
+  // false = no override: the app's scope applies
+  bool resolveRegionScope(TransportKey& dest) const {
+    memset(dest.key, 0, sizeof(dest.key));
+    if (_region[0] == 0) return false;
+    if (strcmp(_region, "*") == 0) return true;   // null key = unscoped
+    char tag[sizeof(_region) + 1];
+    snprintf(tag, sizeof(tag), "#%s", _region[0] == '#' ? &_region[1] : _region);
+    SHA256 sha;   // hashtag region key, as TransportKeyStore::getAutoKeyFor()
+    sha.update(tag, strlen(tag));
+    sha.finalize(dest.key, sizeof(dest.key));
+    return true;
   }
 
   void loadPersistedGroupName() {
@@ -302,7 +359,15 @@ class TrackerHybridTask {
     }
 
     uint32_t timestamp = the_mesh.getRTCClock()->getCurrentTimeUnique();
+    TransportKey scope;
+    bool has_region = resolveRegionScope(scope);
+    if (has_region) {
+      the_mesh.setChannelScopeOverride(&scope);   // scope is computed during the send itself
+    }
     the_mesh.sendGroupMessage(timestamp, channel.channel, sender_name, text, strlen(text));
+    if (has_region) {
+      the_mesh.setChannelScopeOverride(NULL);
+    }
   }
 
   void startTrackingCycle() {
@@ -423,9 +488,22 @@ public:
     return _group_psk;
   }
 
+  bool setRegion(const char* region) {
+    if (!region || !applyRegion(region)) {
+      return false;
+    }
+    persistRegion();
+    return true;
+  }
+
+  const char* getRegion() const {
+    return _region[0] ? _region : "default";
+  }
+
   void begin() {
     loadPersistedGroupPSK();
     loadPersistedGroupName();
+    loadPersistedRegion();
     _next_measure_millis = millis() + TRACKER_BOOT_GRACE_SECS * 1000UL;
   }
 
@@ -458,6 +536,14 @@ bool trackerHybridSetGroupPSK(const char* psk) {
 
 const char* trackerHybridGetGroupPSK() {
   return tracker_hybrid_task.getGroupPSK();
+}
+
+bool trackerHybridSetRegion(const char* region) {
+  return tracker_hybrid_task.setRegion(region);
+}
+
+const char* trackerHybridGetRegion() {
+  return tracker_hybrid_task.getRegion();
 }
 #endif
 

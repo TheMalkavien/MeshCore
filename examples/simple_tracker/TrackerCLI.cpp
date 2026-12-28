@@ -13,7 +13,7 @@ bool TrackerMesh::handleCustomCommand(uint32_t sender_timestamp, char* command, 
 bool TrackerMesh::handleTrackerStatusCommand(char* command, char* reply) {
   if (strcmp(command, "tracker") == 0 || strcmp(command, "tracker status") == 0) {
     snprintf(reply, TRACKER_CLI_REPLY_SIZE,
-      "tracker: interval=%lus timeout=%lus sleep=%s fix=%s min_sats=%u min_age=%us group=%s tx=%s extpower=%s drop=%u",
+      "tracker: interval=%lus timeout=%lus sleep=%s fix=%s min_sats=%u min_age=%us group=%s tx=%s extpower=%s drop=%u region=%s",
       (unsigned long)_interval_secs,
       (unsigned long)_gps_timeout_secs,
       _sleep_enabled ? "on" : "off",
@@ -23,7 +23,8 @@ bool TrackerMesh::handleTrackerStatusCommand(char* command, char* reply) {
       _group_name,
       _group_ready ? "on" : "OFF(no key)",
       _ignore_external_power ? "ignore" : "pause",
-      (unsigned)_dropped_reports);
+      (unsigned)_dropped_reports,
+      groupRegionLabel());
     return true;
   }
 
@@ -39,8 +40,9 @@ bool TrackerMesh::handleTrackerStatusCommand(char* command, char* reply) {
         _group_name);
       return true;
     }
-    snprintf(reply, TRACKER_CLI_REPLY_SIZE, "group=%s psk=%s (%s) hash=%02X%02X%02X%02X",
+    snprintf(reply, TRACKER_CLI_REPLY_SIZE, "group=%s region=%s psk=%s (%s) hash=%02X%02X%02X%02X",
       _group_name,
+      groupRegionLabel(),
       _group_psk,
       _group_psk_is_default ? "default" : "custom",
       _group_channel.hash[0],
@@ -175,6 +177,27 @@ bool TrackerMesh::handleTrackerGroupCommand(char* command, char* reply) {
         strcpy(reply, "OK (reports disabled: set tracker group.psk <key>)");
       }
       persistTrackerConfig();
+    }
+    return true;
+  }
+
+  if (memcmp(command, "tracker group.region ", 21) == 0) {
+    const char* region = &command[21];
+    if (strcmp(region, "default") == 0) {
+      region = "";   // follow the node's 'region default'
+    }
+    const char* bare = (region[0] == '#' || region[0] == '$') ? &region[1] : region;
+    TransportKey scope;
+    if (region[0] && bare[0] == 0) {
+      strcpy(reply, "Error: empty region name");
+    } else if (strlen(region) >= sizeof(_group_region)) {
+      snprintf(reply, TRACKER_CLI_REPLY_SIZE, "Error: region name too long (max %u)", (unsigned)(sizeof(_group_region) - 1));
+    } else if (!resolveGroupScope(region, scope)) {
+      strcpy(reply, "Error: unknown private region (add it with 'region put' first)");
+    } else {
+      StrHelper::strncpy(_group_region, region, sizeof(_group_region));
+      persistTrackerConfig();
+      strcpy(reply, "OK");
     }
     return true;
   }

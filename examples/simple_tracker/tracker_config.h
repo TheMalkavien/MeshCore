@@ -37,6 +37,13 @@
   #define TRACKER_DEFAULT_GROUP_PSK ""
 #endif
 
+// Region (flood scope) of the reports, set with 'tracker group.region <name|*|default>'.
+// "" follows the node's 'region default'; "*" sends them unscoped; "name"/"#name" is a
+// hashtag region; "$name" a private region that must exist in the node's region map.
+#ifndef TRACKER_DEFAULT_GROUP_REGION
+  #define TRACKER_DEFAULT_GROUP_REGION ""
+#endif
+
 #ifndef TRACKER_DEFAULT_SLEEP_ENABLED
   #define TRACKER_DEFAULT_SLEEP_ENABLED 0
 #endif

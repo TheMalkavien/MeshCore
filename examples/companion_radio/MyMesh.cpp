@@ -24,6 +24,15 @@ const char* __attribute__((weak)) trackerHybridGetGroupPSK() {
   return NULL;
 }
 
+bool __attribute__((weak)) trackerHybridSetRegion(const char* region) {
+  (void)region;
+  return false;
+}
+
+const char* __attribute__((weak)) trackerHybridGetRegion() {
+  return NULL;
+}
+
 #define CMD_APP_START                 1
 #define CMD_SEND_TXT_MSG              2
 #define CMD_SEND_CHANNEL_TXT_MSG      3
@@ -518,7 +527,9 @@ void MyMesh::sendFloodScoped(const ContactInfo& recipient, mesh::Packet* pkt, ui
 }
 void MyMesh::sendFloodScoped(const mesh::GroupChannel& channel, mesh::Packet* pkt, uint32_t delay_millis) {
   // TODO: have per-channel send_scope
-  if (send_unscoped) {
+  if (channel_scope_override) {
+    sendFloodScoped(*channel_scope_override, pkt, delay_millis);   // hybrid tracker's region
+  } else if (send_unscoped) {
     sendFlood(pkt, delay_millis, _prefs.path_hash_mode + 1);  // app has explicitly requested un-scoped
   } else {
     TransportKey default_scope;
@@ -1910,6 +1921,23 @@ void MyMesh::handleCmdFrame(size_t len) {
         dp = strchr(dp, 0);
       }
     }
+    const char* tracker_region = trackerHybridGetRegion();
+    if (tracker_region) {
+      const char* key = "tracker.region";
+      const char* value = tracker_region[0] ? tracker_region : "default";
+      int remaining = 140 - (int)(dp - start);
+      int needed = (dp > start ? 1 : 0) + (int)strlen(key) + 1 + (int)strlen(value);
+      if (remaining > needed) {
+        if (dp > start) {
+          *dp++ = ',';
+        }
+        strcpy(dp, key);
+        dp = strchr(dp, 0);
+        *dp++ = ':';
+        strcpy(dp, value);
+        dp = strchr(dp, 0);
+      }
+    }
     _serial->writeFrame(out_frame, dp - (char *)out_frame);
   } else if (cmd_frame[0] == CMD_SET_CUSTOM_VAR && len >= 4) {
     cmd_frame[len] = 0;
@@ -1922,6 +1950,8 @@ void MyMesh::handleCmdFrame(size_t len) {
         success = trackerHybridSetGroupName(np);
       } else if (strcmp(sp, "tracker.group.psk") == 0) {
         success = trackerHybridSetGroupPSK(np);
+      } else if (strcmp(sp, "tracker.region") == 0) {
+        success = trackerHybridSetRegion(np);
       } else {
         success = sensors.setSettingValue(sp, np);
       }
